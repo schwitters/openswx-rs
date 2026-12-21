@@ -1,9 +1,10 @@
 //! Implementation of `openswx` CLI subcommands.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use openswx::{Document, PropertyValue, SwxDocument, SwxEditor};
+use openswx_bom::{BomConfig, FileSystemResolver, build_bom, format_bom_tree};
 use serde::Serialize;
 
 /// Supported value types for `openswx props set`.
@@ -279,6 +280,35 @@ pub(crate) fn run_configs_list(file: &Path, json: bool) -> Result<String, String
         })
         .collect();
     Ok(lines.join("\n"))
+}
+
+/// Generates a Bill of Materials (BOM) tree starting at `file`.
+pub(crate) fn run_bom(
+    file: &Path,
+    rules_path: Option<&Path>,
+    search_dirs: &[PathBuf],
+    json: bool,
+) -> Result<String, String> {
+    let config = match rules_path {
+        Some(path) => BomConfig::from_toml_file(path).map_err(|e| e.to_string())?,
+        None => BomConfig::default_erp(),
+    };
+    let mut resolver = FileSystemResolver::new(search_dirs.to_vec());
+    let result = build_bom(file, &config, &mut resolver).map_err(|e| e.to_string())?;
+    if json {
+        return serde_json::to_string_pretty(&result).map_err(|e| e.to_string());
+    }
+    let mut out = format_bom_tree(&result.root);
+    if !result.diagnostics.is_empty() {
+        out.push_str("\n\nDiagnostics:");
+        for diag in &result.diagnostics {
+            out.push_str(&format!(
+                "\n  [{:?}] {}: {}",
+                diag.severity, diag.code, diag.message
+            ));
+        }
+    }
+    Ok(out)
 }
 
 fn select_properties(

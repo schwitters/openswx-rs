@@ -1,0 +1,222 @@
+//! Integration tests for `openswx-bom` covering assembly aggregation,
+//! `KG -> KT` pruning, `FT -> MS` material synthesis, weldment cutlists,
+//! drawing entry resolution, and TOML configuration parsing.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use openswx::{Component, Configuration, CutListItem, Document, DocumentType, Sheet, SheetView};
+use openswx_bom::{BomConfig, BomError, InMemoryResolver, build_bom, format_bom_tree};
+
+fn props(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+fn part_doc(pairs: &[(&str, &str)]) -> Document {
+    Document {
+        doc_type: DocumentType::Part,
+        global_properties: props(pairs),
+        configurations: vec![Configuration {
+            name: "Default".to_owned(),
+            ..Configuration::default()
+        }],
+        ..Document::default()
+    }
+}
+
+fn comp(name: &str, path: &str, suppressed: bool) -> Component {
+    Component {
+        name: name.to_owned(),
+        path: path.to_owned(),
+        is_suppressed: suppressed,
+        ..Component::default()
+    }
+}
+
+fn build_sample_assembly_resolver() -> InMemoryResolver {
+    let mut resolver = InMemoryResolver::default();
+    resolver.insert(
+        "Bolt.SLDPRT",
+        part_doc(&[("Teilenummer", "900-001"), ("Art", "KT")]),
+    );
+    resolver.insert(
+        "Plate.SLDPRT",
+        part_doc(&[
+            ("Teilenummer", "100-010"),
+            ("Art", "FT"),
+            ("MaterialNr", "770-040"),
+            ("Dim1", "120"),
+            ("Dim2", "40"),
+        ]),
+    );
+    resolver.insert(
+        "Motor.SLDASM",
+        Document {
+            doc_type: DocumentType::Assembly,
+            global_properties: props(&[("Teilenummer", "500-KG"), ("Art", "KG")]),
+            configurations: vec![Configuration {
+                name: "Default".to_owned(),
+                components: vec![comp("Bolt-Inner", r"C:\Parts\Bolt.SLDPRT", false)],
+                ..Configuration::default()
+            }],
+            ..Document::default()
+        },
+    );
+    resolver.insert(
+        "Top.SLDASM",
+        Document {
+            doc_type: DocumentType::Assembly,
+            global_properties: props(&[("Teilenummer", "001-TOP"), ("Art", "BG")]),
+            configurations: vec![Configuration {
+                name: "Default".to_owned(),
+                components: vec![
+                    comp("Bolt-1", r"C:\Parts\Bolt.SLDPRT", false),
+                    comp("Bolt-2", r"C:\Parts\Bolt.SLDPRT", false),
+                    comp("Bolt-Suppressed", r"C:\Parts\Bolt.SLDPRT", true),
+                    comp("FT-1", r"C:\Parts\Plate.SLDPRT", false),
+                    comp("KG-1", r"C:\Parts\Motor.SLDASM", false),
+                ],
+                ..Configuration::default()
+            }],
+            ..Document::default()
+        },
+    );
+    resolver
+}
+
+#[test]
+fn assembly_aggregates_duplicates_prunes_kg_and_synthesizes_ms() {
+    let mut resolver = build_sample_assembly_resolver();
+    let result = build_bom(
+        Path::new("Top.SLDASM"),
+        &BomConfig::default(),
+        &mut resolver,
+    )
+    .expect("bom");
+
+    assert_eq!(result.root.number, "001-TOP");
+    assert_eq!(result.root.children.len(), 3);
+    assert_eq!(result.root.children[0].number, "900-001");
+    assert_eq!(result.root.children[0].quantity, 2);
+
+    let ft_node = &result.root.children[1];
+    assert_eq!(ft_node.kind, "FT");
+    assert_eq!(ft_node.dim1, Some(0.0));
+    assert_eq!(ft_node.children.len(), 1);
+    assert_eq!(ft_node.children[0].kind, "MS");
+    assert_eq!(ft_node.children[0].number, "770-040");
+    assert_eq!(ft_node.children[0].dim1, Some(120.0));
+
+    let kg_node = &result.root.children[2];
+    assert_eq!(kg_node.kind, "KT");
+    assert!(kg_node.children.is_empty());
+
+    let tree = format_bom_tree(&result.root);
+    assert!(tree.contains("[MS] 770-040"));
+}
+
+#[test]
+fn weldment_enforces_config_and_aggregates_cutlist_by_number_and_dims() {
+    let mut resolver = InMemoryResolver::default();
+    let weldment = Document {
+        doc_type: DocumentType::Part,
+        global_properties: props(&[("Teilenummer", "004-998"), ("Art", "SC")]),
+        configurations: vec![
+            Configuration {
+                index: 0,
+                name: "Standard<Wie bearbeitet>".to_owned(),
+                ..Configuration::default()
+            },
+            Configuration {
+                index: 1,
+                name: "Standard<Wie geschweißt>".to_owned(),
+                cut_list: vec![
+                    CutListItem {
+                        name: "Tube<1>".to_owned(),
+                        quantity: 2,
+                        properties: props(&[
+                            ("Teilenummer", "778-080"),
+                            ("Art", "MT"),
+                            ("Dim1", "150"),
+                        ]),
+                    },
+                    CutListItem {
+                        name: "Tube<2>".to_owned(),
+                        quantity: 3,
+                        properties: props(&[
+                            ("Teilenummer", "778-080"),
+                            ("Art", "MT"),
+                            ("Dim1", "150"),
+                        ]),
+                    },
+                    CutListItem {
+                        name: "Tube<3>".to_owned(),
+                        quantity: 1,
+                        properties: props(&[
+                            ("Teilenummer", "778-080"),
+                            ("Art", "MT"),
+                            ("Dim1", "200"),
+                        ]),
+                    },
+                ],
+                ..Configuration::default()
+            },
+        ],
+        ..Document::default()
+    };
+    resolver.insert("Weld.SLDPRT", weldment);
+
+    let result = build_bom(
+        Path::new("Weld.SLDPRT"),
+        &BomConfig::default(),
+        &mut resolver,
+    )
+    .expect("weld");
+
+    assert_eq!(result.root.configuration, "Standard<Wie geschweißt>");
+    assert_eq!(result.root.children.len(), 2);
+    assert_eq!(result.root.children[0].count, 5);
+    assert_eq!(result.root.children[0].dim1, Some(150.0));
+    assert_eq!(result.root.children[1].count, 1);
+    assert_eq!(result.root.children[1].dim1, Some(200.0));
+}
+
+#[test]
+fn drawing_rejects_ambiguous_configurations_and_loads_example_toml() {
+    let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("bom-rules.example.toml");
+    let cfg = BomConfig::from_toml_file(&example_path).expect("load example toml");
+    assert!(cfg.kind_rule("KG").is_some_and(|r| r.remove_children));
+
+    let mut resolver = InMemoryResolver::default();
+    resolver.insert(
+        "Drw.SLDDRW",
+        Document {
+            doc_type: DocumentType::Drawing,
+            sheets: vec![Sheet {
+                name: "Sheet1".to_owned(),
+                preview_png: Vec::new(),
+                views: vec![
+                    SheetView {
+                        name: "V1".to_owned(),
+                        referenced_document: "A.SLDPRT".to_owned(),
+                        referenced_configuration: "ConfigA".to_owned(),
+                    },
+                    SheetView {
+                        name: "V2".to_owned(),
+                        referenced_document: "A.SLDPRT".to_owned(),
+                        referenced_configuration: "ConfigB".to_owned(),
+                    },
+                ],
+            }],
+            ..Document::default()
+        },
+    );
+
+    let err = build_bom(Path::new("Drw.SLDDRW"), &cfg, &mut resolver).unwrap_err();
+    assert!(matches!(err, BomError::AmbiguousDrawingConfig { .. }));
+}

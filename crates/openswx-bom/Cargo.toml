@@ -1,0 +1,16 @@
+[package]
+name = "openswx-bom"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Configurable Bill of Materials (BOM) generator for SolidWorks documents built on openswx."
+
+[lints]
+workspace = true
+
+[dependencies]
+openswx = { path = "../openswx", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+toml = "0.9"

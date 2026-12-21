@@ -1,0 +1,87 @@
+# Example BOM generation rules for `openswx-bom` / `openswx bom --rules`
+
+[[known_kinds]]
+name = "BG"
+
+[[known_kinds]]
+name = "FT"
+synthesize_material_child = "MS"
+
+[[known_kinds]]
+name = "KT"
+
+[[known_kinds]]
+name = "KG"
+remove_children = true
+convert_to = "KT"
+
+[[known_kinds]]
+name = "SC"
+
+[[known_kinds]]
+name = "MT"
+
+[[known_kinds]]
+name = "MS"
+
+[[known_kinds]]
+name = "NS"
+
+[[known_kinds]]
+name = "NZ"
+
+[[enforce_configuration_for_kind]]
+kind = "SC"
+config_name = "Standard<Wie geschweißt>"
+
+[filter]
+exclude_suppressed = true
+exclude_hidden = false
+exclude_from_bom = true
+exclude_virtual = true
+exclude_zero_count_cutlist = true
+exclude_kinds = ["NS", "NZ"]
+
+[[mapping]]
+property = "Teilenummer"
+field = "number"
+
+[[mapping]]
+property = "Zeichnungsnummer"
+field = "drawing_number"
+
+[[mapping]]
+property = "MaterialNr"
+field = "material_number"
+
+[[mapping]]
+property = "Dim1"
+field = "dim1"
+
+[[mapping]]
+property = "Dim2"
+field = "dim2"
+
+[[mapping]]
+property = "Description"
+field = "description"
+
+[[mapping]]
+property = "Description2"
+field = "description2"
+
+[[mapping]]
+property = "Art"
+field = "kind"
+
+[[validations]]
+name = "kind_valid"
+field = "kind"
+not_empty = true
+is_known_kind = true
+
+[[validations]]
+name = "number_present"
+field = "number"
+not_for_kinds = ["NS", "NZ"]
+not_empty = true

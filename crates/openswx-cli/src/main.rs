@@ -10,8 +10,9 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::commands::{
-    PropertyTypeArg, run_configs_list, run_cutlist_list, run_cutlist_remove, run_cutlist_set,
-    run_dump, run_props_list, run_props_remove, run_props_set, run_refs_list, run_refs_replace,
+    PropertyTypeArg, run_bom, run_configs_list, run_cutlist_list, run_cutlist_remove,
+    run_cutlist_set, run_dump, run_props_list, run_props_remove, run_props_set, run_refs_list,
+    run_refs_replace,
 };
 
 #[derive(Debug, Parser)]
@@ -54,6 +55,20 @@ enum Command {
     Configs {
         #[command(subcommand)]
         action: ConfigsAction,
+    },
+    /// Generate a Bill of Materials (BOM) tree using TOML rules.
+    Bom {
+        /// Path to the entry SolidWorks file (.SLDDRW, .SLDASM, or .SLDPRT).
+        file: PathBuf,
+        /// Optional TOML BOM rules file (defaults to built-in ERP standard rules).
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        /// Additional directories to search for referenced parts/assemblies.
+        #[arg(long = "search-dir")]
+        search_dirs: Vec<PathBuf>,
+        /// Output complete BOM and diagnostics as JSON instead of an ASCII tree.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -254,6 +269,12 @@ fn dispatch(cli: Cli) -> Result<String, String> {
         Command::Configs { action } => match action {
             ConfigsAction::List { file, json } => run_configs_list(&file, json),
         },
+        Command::Bom {
+            file,
+            rules,
+            search_dirs,
+            json,
+        } => run_bom(&file, rules.as_deref(), &search_dirs, json),
     }
 }
 
