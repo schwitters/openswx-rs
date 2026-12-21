@@ -113,7 +113,9 @@ impl<'a> OleReader<'a> {
         self.header.first_difat_sector = read_u32_le_at(self.data, 68).unwrap_or(END_OF_CHAIN);
 
         for (i, slot) in self.header.difat.iter_mut().enumerate() {
-            let off = 76usize.saturating_add(i.saturating_mul(4));
+            let Some(off) = i.checked_mul(4).and_then(|d| 76usize.checked_add(d)) else {
+                return false;
+            };
             *slot = read_u32_le_at(self.data, off).unwrap_or(FREE_SECT);
         }
         true
@@ -141,14 +143,19 @@ impl<'a> OleReader<'a> {
             }
             let last_idx = entries_per_sector.saturating_sub(1);
             for i in 0..last_idx {
-                let s = read_u32_le_at(self.data, off.saturating_add(i.saturating_mul(4)))
-                    .unwrap_or(FREE_SECT);
+                let Some(entry_off) = i.checked_mul(4).and_then(|d| off.checked_add(d)) else {
+                    break;
+                };
+                let s = read_u32_le_at(self.data, entry_off).unwrap_or(FREE_SECT);
                 if s == FREE_SECT || s == END_OF_CHAIN || s == FAT_SECT {
                     break;
                 }
                 fat_sectors.push(s);
             }
-            difat_sec = read_u32_le_at(self.data, off.saturating_add(last_idx.saturating_mul(4)))
+            difat_sec = last_idx
+                .checked_mul(4)
+                .and_then(|d| off.checked_add(d))
+                .and_then(|entry_off| read_u32_le_at(self.data, entry_off))
                 .unwrap_or(END_OF_CHAIN);
         }
 
@@ -158,8 +165,10 @@ impl<'a> OleReader<'a> {
                 continue;
             };
             for i in 0..entries_per_sector {
-                let val = read_u32_le_at(self.data, off.saturating_add(i.saturating_mul(4)))
-                    .unwrap_or(FREE_SECT);
+                let Some(entry_off) = i.checked_mul(4).and_then(|d| off.checked_add(d)) else {
+                    break;
+                };
+                let val = read_u32_le_at(self.data, entry_off).unwrap_or(FREE_SECT);
                 self.fat.push(val);
             }
         }
@@ -179,8 +188,10 @@ impl<'a> OleReader<'a> {
                 break;
             }
             for i in 0..entries_per_sector {
-                let val = read_u32_le_at(self.data, off.saturating_add(i.saturating_mul(4)))
-                    .unwrap_or(FREE_SECT);
+                let Some(entry_off) = i.checked_mul(4).and_then(|d| off.checked_add(d)) else {
+                    break;
+                };
+                let val = read_u32_le_at(self.data, entry_off).unwrap_or(FREE_SECT);
                 self.mini_fat.push(val);
             }
             let Some(&next) = usize::try_from(sec).ok().and_then(|idx| self.fat.get(idx)) else {

@@ -233,7 +233,6 @@ struct ChunkHeader {
     compressed_size: u32,
     uncompressed_size: u32,
     encoded_name_size: u32,
-    name_start: usize,
     name_end: usize,
     name: String,
 }
@@ -354,7 +353,6 @@ fn read_chunk_header(
         compressed_size,
         uncompressed_size,
         encoded_name_size,
-        name_start,
         name_end,
         name,
     })
@@ -401,7 +399,6 @@ fn parse_chunk_at(
     let Some(hdr) = read_chunk_header(data, marker_pos, key, inspection) else {
         return fallback_next;
     };
-    let _ = hdr.name_start;
 
     let data_end = usize::try_from(hdr.compressed_size)
         .ok()
@@ -580,21 +577,21 @@ fn scan_cd_entries(
     for _ in 0..count {
         let fixed_end = pos.checked_add(CENTRAL_FIXED_LEN)?;
         if fixed_end > cd_end
-            || data.get(pos.saturating_add(6)..pos.saturating_add(12))
-                != Some(MARKER_PREFIX.as_slice())
+            || data.get(pos.checked_add(6)?..pos.checked_add(12)?) != Some(MARKER_PREFIX.as_slice())
         {
             return None;
         }
-        let name_len = usize::from(read_u16_le_at(data, pos.saturating_add(28))?);
-        let extra_len = usize::from(read_u16_le_at(data, pos.saturating_add(30))?);
-        let comment_len = usize::from(read_u16_le_at(data, pos.saturating_add(32))?);
-        let local_rel = usize::try_from(read_u32_le_at(data, pos.saturating_add(42))?).ok()?;
+        let name_len = usize::from(read_u16_le_at(data, pos.checked_add(28)?)?);
+        let extra_len = usize::from(read_u16_le_at(data, pos.checked_add(30)?)?);
+        let comment_len = usize::from(read_u16_le_at(data, pos.checked_add(32)?)?);
+        let local_rel = usize::try_from(read_u32_le_at(data, pos.checked_add(42)?)?).ok()?;
         let name_end = fixed_end.checked_add(name_len)?;
         let name = rol_decode(data.get(fixed_end..name_end)?, key);
         if !is_valid_stream_name(&name) {
             return None;
         }
-        entries.push((name, OUTER_LEN.saturating_add(local_rel).saturating_add(4)));
+        let local_marker = OUTER_LEN.checked_add(local_rel)?.checked_add(4)?;
+        entries.push((name, local_marker));
         pos = name_end.checked_add(extra_len)?.checked_add(comment_len)?;
     }
     if pos > cd_end {
@@ -633,6 +630,7 @@ fn read_metadata_from_cd(
     for (name, local_marker) in entries {
         if should_inflate_for_metadata(&name) {
             let mut none_insp = None;
+            // Next-offset return value is unused because CD entries supply exact local offsets.
             let _ = parse_chunk_at(data, local_marker, key, streams, &mut none_insp);
         } else if should_register_name_only(&name) {
             streams.entry(name).or_default();
@@ -660,6 +658,7 @@ pub(crate) fn read_single_modern_stream(data: &[u8], target_name: &str) -> Optio
             if name == target_name {
                 let mut streams = StreamMap::new();
                 let mut none_insp = None;
+                // Next-offset return value is unused; presence is checked via `streams.remove`.
                 let _ = parse_chunk_at(data, local_marker, key, &mut streams, &mut none_insp);
                 return streams.remove(target_name);
             }

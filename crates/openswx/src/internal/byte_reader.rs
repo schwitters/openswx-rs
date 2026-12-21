@@ -63,14 +63,6 @@ impl<'a> ByteReader<'a> {
         Some(u32::from_le_bytes(arr))
     }
 
-    /// Reads a little-endian `u64`.
-    #[allow(dead_code)]
-    pub(crate) fn read_u64_le(&mut self) -> Option<u64> {
-        let bytes = self.read_slice(8)?;
-        let arr: [u8; 8] = bytes.try_into().ok()?;
-        Some(u64::from_le_bytes(arr))
-    }
-
     /// Returns a sub-slice of the next `n` bytes and advances the cursor.
     pub(crate) fn read_slice(&mut self, n: usize) -> Option<&'a [u8]> {
         let end = self.pos.checked_add(n)?;

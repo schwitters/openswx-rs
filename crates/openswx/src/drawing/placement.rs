@@ -6,7 +6,7 @@ use roxmltree::Document as XmlDocument;
 
 use crate::drawing::binary_scan::{UTF16_MARKER, find_bytes};
 use crate::drawing::sheet_format::read_sheet_format_lines;
-use crate::drawing::{CachedDrawingView, DrawingViewPlacement, Line3D, Rect2, Vec2, Vec3};
+use crate::drawing::{CachedDrawingView, DrawingViewPlacement, Rect2, Vec2, Vec3};
 use crate::error::{Error, Result};
 use crate::internal::byte_reader::{read_f64_le_at, read_u16_le_at};
 
@@ -778,6 +778,3 @@ pub(crate) fn find_standard_sheet_size(
     }
     selected
 }
-
-#[allow(dead_code)]
-fn _keep_line3d_import(_: &Line3D) {}

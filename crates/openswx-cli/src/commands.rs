@@ -485,6 +485,7 @@ pub fn run_thirdparty_remove(
                 ));
             }
             if entries.is_empty() {
+                // The store was just loaded above, so removing it here cannot return `false`.
                 let _ = editor
                     .remove_third_party_storage_store(store_name)
                     .map_err(|e| e.to_string())?;
