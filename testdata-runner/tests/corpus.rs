@@ -4,10 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
-use openswx::{
-    CachedSheetStreams, ContainerKind, SvgOptions, SwxDocument, SwxEditor,
-    extract_parasolid_streams, inspect_container, read_cached_sheet, write_sheet_svg,
-};
+use openswx::container::{ContainerKind, extract_parasolid_streams, inspect_container};
+use openswx::drawing::{CachedSheetStreams, read_cached_sheet};
+use openswx::{SvgOptions, SwxDocument, SwxEditor, write_sheet_svg};
 
 fn testdata_root() -> PathBuf {
     std::env::var_os("OPENSWX_TESTDATA")

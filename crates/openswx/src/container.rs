@@ -345,13 +345,15 @@ fn inspect_ole2_bytes(bytes: &[u8]) -> Result<ContainerInspection> {
     })
 }
 
-/// Inspects a modern SolidWorks container file on disk without interpreting its streams.
+/// Inspects a SolidWorks container file (modern 2015+ or legacy pre-2015 OLE2/CFB)
+/// on disk without interpreting its document metadata.
 ///
 /// # Errors
 /// Returns [`Error::Io`] if the file cannot be read, [`Error::UnsupportedFormat`]
-/// for legacy OLE2/CFB or ZIP/OPC files, or [`Error::InvalidFormat`] if the file
-/// is empty or unrecognised.
-pub fn inspect_container(path: &Path) -> Result<ContainerInspection> {
+/// for ZIP/OPC (3DExperience) files, or [`Error::InvalidFormat`] if the file is
+/// empty or unrecognised.
+pub fn inspect_container(path: impl AsRef<Path>) -> Result<ContainerInspection> {
+    let path = path.as_ref();
     let data = std::fs::read(path).map_err(|source| Error::Io {
         path: path.to_path_buf(),
         source,

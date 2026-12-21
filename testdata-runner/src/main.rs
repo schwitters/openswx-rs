@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use openswx::{ContainerKind, DocumentType, SwxDocument, SwxEditor, inspect_container};
+use openswx::container::{ContainerKind, inspect_container};
+use openswx::{DocumentType, SwxDocument, SwxEditor};
 
 #[derive(Default)]
 struct CorpusStats {

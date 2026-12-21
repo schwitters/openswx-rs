@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::internal::cutlist_writer::{remove_cutlist_property_xml, upsert_cutlist_property_xml};
 use crate::internal::modern_writer::ModernEnvelope;
 use crate::internal::property_writer::{
-    remove_property_xml, upsert_property_xml, validate_xml_text,
+    parse_typed_properties_xml, remove_property_xml, upsert_property_xml, validate_xml_text,
 };
 use crate::internal::reference_writer::{
     replace_compinstancetree_path, replace_header2_path, replace_keywords_path,
@@ -27,8 +27,24 @@ use crate::internal::third_party::{
     validate_third_party_name,
 };
 
-pub use crate::internal::property_writer::PropertyValue;
+pub use crate::internal::property_writer::{PropertyValue, TypedProperty};
 pub use crate::internal::reference_writer::ReferenceReplacementReport;
+
+/// Target scope for unified property edits on [`SwxEditor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertyScope<'a> {
+    /// File-level custom properties (`docProps/custom.xml`).
+    Global,
+    /// Configuration-specific custom properties (`docProps/Config-<n>-Properties.xml`).
+    Configuration(i32),
+    /// Weldment cut-list item custom properties (`docProps/Config-<n>-Cutlist-Properties.xml`).
+    CutList {
+        /// Zero-based configuration index.
+        configuration: i32,
+        /// Exact cut-list feature name.
+        item_name: &'a str,
+    },
+}
 
 /// Editable SolidWorks 2015+ document container.
 #[derive(Debug, Clone)]
@@ -39,11 +55,15 @@ pub struct SwxEditor {
 impl SwxEditor {
     /// Opens a SolidWorks 2015+ file from disk for editing.
     ///
+    /// Note: only modern 2015+ containers are editable. Legacy OLE2/CFB files are
+    /// supported for reading via [`crate::SwxDocument::open`] only.
+    ///
     /// # Errors
     /// Returns [`Error::Io`] if reading fails, [`Error::UnsupportedFormat`] for
     /// non-modern containers (e.g. OLE2/CFB or ZIP/OPC), or [`Error::InvalidFormat`]
     /// if the container cannot be parsed.
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
         let data = std::fs::read(path).map_err(|source| Error::Io {
             path: path.to_path_buf(),
             source,
@@ -60,6 +80,73 @@ impl SwxEditor {
         Ok(Self {
             envelope: ModernEnvelope::from_bytes(data)?,
         })
+    }
+
+    /// Sets or inserts a property in the given [`PropertyScope`].
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`], [`Error::InvalidFormat`], or [`Error::NotFound`]
+    /// according to the target scope.
+    pub fn set_property(
+        &mut self,
+        scope: PropertyScope<'_>,
+        name: &str,
+        value: impl Into<PropertyValue>,
+    ) -> Result<()> {
+        match scope {
+            PropertyScope::Global => self.set_global_property(name, value),
+            PropertyScope::Configuration(idx) => self.set_configuration_property(idx, name, value),
+            PropertyScope::CutList {
+                configuration,
+                item_name,
+            } => self.set_cutlist_property(configuration, item_name, name, value),
+        }
+    }
+
+    /// Removes a property from the given [`PropertyScope`], returning `Ok(true)` if removed.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`], [`Error::InvalidFormat`], or [`Error::NotFound`]
+    /// according to the target scope.
+    pub fn remove_property(&mut self, scope: PropertyScope<'_>, name: &str) -> Result<bool> {
+        match scope {
+            PropertyScope::Global => self.remove_global_property(name),
+            PropertyScope::Configuration(idx) => self.remove_configuration_property(idx, name),
+            PropertyScope::CutList {
+                configuration,
+                item_name,
+            } => self.remove_cutlist_property(configuration, item_name, name),
+        }
+    }
+
+    /// Reads typed file-level custom properties (including formula expressions) from `docProps/custom.xml`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidFormat`] if `docProps/custom.xml` is malformed.
+    pub fn typed_global_properties(&self) -> Result<Vec<TypedProperty>> {
+        match self.envelope.stream("docProps/custom.xml") {
+            Some(bytes) => parse_typed_properties_xml(bytes),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Reads typed configuration-specific custom properties (including formula expressions)
+    /// from `docProps/Config-<config_index>-Properties.xml`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] if `config_index < 0`, or [`Error::InvalidFormat`]
+    /// if the configuration property stream is malformed.
+    pub fn typed_configuration_properties(&self, config_index: i32) -> Result<Vec<TypedProperty>> {
+        if config_index < 0 {
+            return Err(Error::InvalidArgument {
+                reason: format!("configuration index must be non-negative, got {config_index}"),
+            });
+        }
+        let stream_name = format!("docProps/Config-{config_index}-Properties.xml");
+        match self.envelope.stream(&stream_name) {
+            Some(bytes) => parse_typed_properties_xml(bytes),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Sets or inserts a file-level custom property in `docProps/custom.xml`.
@@ -488,9 +575,9 @@ impl SwxEditor {
     /// # Errors
     /// Returns [`Error::Io`] if writing, syncing, or replacing fails, or
     /// serialization errors from [`Self::to_bytes`].
-    pub fn save(&self, path: &Path) -> Result<()> {
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         let bytes = self.to_bytes()?;
-        atomic_write_file(path, &bytes)
+        atomic_write_file(path.as_ref(), &bytes)
     }
 }
 

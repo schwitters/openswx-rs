@@ -8,9 +8,9 @@ use std::io::Write;
 
 use flate2::write::{DeflateEncoder, ZlibEncoder};
 use flate2::{Compression, Crc};
+use openswx::container::{ContainerKind, extract_parasolid_streams, inspect_container_bytes};
 use openswx::{
-    ContainerKind, DocumentType, Error, LengthUnit, PropertyValue, SwxDocument, SwxEditor,
-    extract_parasolid_streams, inspect_container_bytes,
+    DocumentType, Error, LengthUnit, PropertyScope, PropertyValue, SwxDocument, SwxEditor,
 };
 
 const MARKER_PREFIX: [u8; 6] = [0x14, 0x00, 0x06, 0x00, 0x08, 0x00];
@@ -540,4 +540,73 @@ fn atomic_save_replaces_existing_file_and_cleans_up_temp_files() {
     ));
 
     drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn typed_property_reads_property_scope_navigation_and_parasolid_convenience() {
+    let custom_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Properties xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">
+  <propertySection name="UserDefinedProperties">
+    <property name="Mass" pid="2"><vt:r8>12.5</vt:r8></property>
+    <property name="" pid="16777218"><vt:lpstr>"SW-Mass@@Default@Part.SLDPRT"</vt:lpstr></property>
+    <property name="Approved" pid="3"><vt:bool>Yes</vt:bool></property>
+  </propertySection>
+</Properties>"#;
+    let base = build_modern_container(&[
+        ("docProps/custom.xml", custom_xml),
+        ("docProps/Config-0-Properties.xml", b"<ConfigProperties/>"),
+    ]);
+
+    let mut editor = SwxEditor::from_bytes(&base).expect("editor");
+    editor
+        .set_property(PropertyScope::Global, "Revision", PropertyValue::Integer(7))
+        .expect("set global via scope");
+    editor
+        .set_property(PropertyScope::Configuration(0), "Configuration", "Default")
+        .expect("set cfg name via scope");
+    editor
+        .set_property(PropertyScope::Configuration(0), "Finish", "Anodized")
+        .expect("set cfg prop via scope");
+
+    let saved = editor.to_bytes().expect("to_bytes");
+
+    // Typed property reads preserve both types and linked formula expressions.
+    let typed = SwxDocument::read_typed_global_properties_from_bytes(&saved).expect("typed props");
+    let mass = typed.iter().find(|p| p.name == "Mass").expect("Mass");
+    assert_eq!(mass.value, PropertyValue::Float(12.5));
+    assert_eq!(
+        mass.expression.as_deref(),
+        Some("\"SW-Mass@@Default@Part.SLDPRT\"")
+    );
+    let rev = typed
+        .iter()
+        .find(|p| p.name == "Revision")
+        .expect("Revision");
+    assert_eq!(rev.value, PropertyValue::Integer(7));
+    let approved = typed
+        .iter()
+        .find(|p| p.name == "Approved")
+        .expect("Approved");
+    assert_eq!(approved.value, PropertyValue::Bool(true));
+
+    // Direct SwxDocument navigation helpers.
+    let doc = SwxDocument::from_bytes(&saved, DocumentType::Part).expect("open doc");
+    assert_eq!(doc.global_property("Revision"), Some("7"));
+    assert_eq!(
+        doc.configuration_by_name("default").map(|c| c.index),
+        Some(0)
+    );
+    assert_eq!(
+        doc.configuration_by_index(0).map(|c| c.name.as_str()),
+        Some("Default")
+    );
+    assert_eq!(
+        doc.configuration_property("DEFAULT", "Finish"),
+        Some("Anodized")
+    );
+    assert!(doc.configuration_by_name("Missing").is_none());
+
+    // High-level Parasolid convenience helper works directly on bytes.
+    let ps = SwxDocument::extract_parasolid_streams_from_bytes(&saved).expect("ps");
+    assert!(ps.payloads.is_empty());
 }

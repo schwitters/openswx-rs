@@ -229,7 +229,7 @@ impl Default for BomConfig {
 }
 
 impl BomConfig {
-    /// Loads a [`BomConfig`] from a TOML string.
+    /// Loads a [`BomConfig`] from a TOML string (ignoring unknown keys for forward compatibility).
     ///
     /// # Errors
     /// Returns [`BomError::TomlParse`] if the TOML syntax or schema is invalid.
@@ -237,16 +237,74 @@ impl BomConfig {
         Ok(toml::from_str(toml_str)?)
     }
 
+    /// Loads a [`BomConfig`] from a TOML string, rejecting any unknown top-level keys.
+    ///
+    /// # Errors
+    /// Returns [`BomError::TomlParse`] if the TOML syntax is invalid, or
+    /// [`BomError::InvalidEntry`] if unknown top-level keys are present.
+    pub fn from_toml_str_strict(toml_str: &str) -> Result<Self> {
+        let unknown = Self::unknown_toml_keys(toml_str)?;
+        if !unknown.is_empty() {
+            return Err(BomError::InvalidEntry {
+                reason: format!("unknown BOM config TOML key(s): {}", unknown.join(", ")),
+            });
+        }
+        Self::from_toml_str(toml_str)
+    }
+
+    /// Returns any unrecognised top-level keys present in a BOM TOML string.
+    ///
+    /// # Errors
+    /// Returns [`BomError::TomlParse`] if the TOML syntax is invalid.
+    pub fn unknown_toml_keys(toml_str: &str) -> Result<Vec<String>> {
+        const KNOWN_TOP_KEYS: [&str; 12] = [
+            "max_depth",
+            "configuration_name",
+            "expand_cut_lists",
+            "aggregation_mode",
+            "drawing_mode",
+            "path_substitutions",
+            "known_kinds",
+            "enforce_configuration_for_kind",
+            "filter",
+            "structure_validations",
+            "mapping",
+            "validations",
+        ];
+        let table: toml::Table = toml::from_str(toml_str)?;
+        let mut unknown: Vec<String> = table
+            .keys()
+            .filter(|k| !KNOWN_TOP_KEYS.contains(&k.as_str()))
+            .cloned()
+            .collect();
+        unknown.sort();
+        Ok(unknown)
+    }
+
     /// Loads a [`BomConfig`] from a TOML file on disk.
     ///
     /// # Errors
     /// Returns [`BomError::Io`] if reading fails or [`BomError::TomlParse`] if parsing fails.
-    pub fn from_toml_file(path: &Path) -> Result<Self> {
+    pub fn from_toml_file(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
         let content = std::fs::read_to_string(path).map_err(|source| BomError::Io {
             path: path.to_path_buf(),
             source,
         })?;
         Self::from_toml_str(&content)
+    }
+
+    /// Loads a [`BomConfig`] from a TOML file on disk, rejecting unknown top-level keys.
+    ///
+    /// # Errors
+    /// Returns [`BomError::Io`], [`BomError::TomlParse`], or [`BomError::InvalidEntry`].
+    pub fn from_toml_file_strict(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let content = std::fs::read_to_string(path).map_err(|source| BomError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_toml_str_strict(&content)
     }
 
     /// Returns the default ERP BOM rule set.
@@ -421,5 +479,13 @@ field = "number"
         assert!(!cfg.is_excluded_kind("BG"));
         assert_eq!(cfg.mapping.len(), 1);
         assert_eq!(cfg.mapping[0].property, "PartNo");
+        assert!(BomConfig::from_toml_str_strict(toml_text).is_ok());
+
+        let with_typo = "expand_cutlist = false\nmax_depth = 2\n";
+        assert_eq!(
+            BomConfig::unknown_toml_keys(with_typo).unwrap(),
+            vec!["expand_cutlist".to_owned()]
+        );
+        assert!(BomConfig::from_toml_str_strict(with_typo).is_err());
     }
 }

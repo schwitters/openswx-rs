@@ -20,8 +20,24 @@ const CUSTOM_PROPS_NS: &str =
 const CONFIG_PROPS_NS: &str = "http://www.solidworks.com/config-properties";
 const EXPRESSION_PID_FLAG: u32 = 0x0100_0000;
 
+/// Typed custom property read from a SolidWorks OOXML property stream,
+/// preserving both the parsed value and any linked formula expression.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct TypedProperty {
+    /// Property name.
+    pub name: String,
+    /// Typed value decoded from the OOXML `vt:*` element.
+    pub value: PropertyValue,
+    /// Raw string value as stored in the XML element.
+    pub raw_value: String,
+    /// Optional SolidWorks formula expression (`pid + 0x01000000`), e.g. `"SW-Mass@@..."`.
+    pub expression: Option<String>,
+}
+
 /// Typed value for a SolidWorks custom property.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum PropertyValue {
     /// Text string (`vt:lpstr`).
     Text(String),
@@ -168,6 +184,46 @@ pub(crate) fn remove_property_xml(
         return Ok(None);
     }
     Ok(Some(render_property_xml(&props, is_config_stream)))
+}
+
+/// Parses a SolidWorks OOXML property stream into typed properties including expressions.
+pub(crate) fn parse_typed_properties_xml(xml_bytes: &[u8]) -> Result<Vec<TypedProperty>> {
+    if xml_bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stored = read_stored_properties(xml_bytes)?;
+    Ok(stored
+        .into_iter()
+        .map(|s| {
+            let value = decode_property_value(&s.vt_tag, &s.raw_value);
+            TypedProperty {
+                name: s.name,
+                value,
+                raw_value: s.raw_value,
+                expression: s.expression,
+            }
+        })
+        .collect())
+}
+
+fn decode_property_value(vt_tag: &str, raw: &str) -> PropertyValue {
+    match vt_tag {
+        "i2" | "i4" | "i8" | "int" => raw.trim().parse::<i64>().map_or_else(
+            |_| PropertyValue::Text(raw.to_owned()),
+            PropertyValue::Integer,
+        ),
+        "r4" | "r8" => raw.trim().parse::<f64>().map_or_else(
+            |_| PropertyValue::Text(raw.to_owned()),
+            PropertyValue::Float,
+        ),
+        "bool" => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => PropertyValue::Bool(true),
+            "false" | "0" | "no" => PropertyValue::Bool(false),
+            _ => PropertyValue::Text(raw.to_owned()),
+        },
+        "filetime" => PropertyValue::Date(raw.to_owned()),
+        _ => PropertyValue::Text(raw.to_owned()),
+    }
 }
 
 fn encode_property_value(value: &PropertyValue) -> (String, String) {

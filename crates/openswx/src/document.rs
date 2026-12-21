@@ -3,15 +3,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use crate::container::{ParasolidExtraction, extract_parasolid_streams, inspect_container_bytes};
+use crate::drawing::{CachedSheetStreams, read_cached_sheet};
 use crate::error::{Error, Result};
 use crate::internal::cmgrhdr_reader::{CMgrHdr2Entry, parse_cmgrhdr2};
 use crate::internal::metadata_reader::{
     discover_virtual_components, extract_bounding_envelope, extract_length_unit,
     extract_preview_bmp,
 };
-use crate::internal::modern_parser::{is_modern_swx, is_zip_opc, parse_modern_metadata_only};
+use crate::internal::modern_parser::{
+    is_modern_swx, is_zip_opc, parse_modern_metadata_only, read_single_modern_stream,
+};
 use crate::internal::ole2_parser::{is_ole2, parse_ole2_format};
 use crate::internal::oleps_reader::{parse_oleps_summary_info, parse_oleps_user_defined};
+use crate::internal::property_writer::{TypedProperty, parse_typed_properties_xml};
 use crate::internal::reference_reader::extract_utf16_cad_references;
 use crate::internal::sheet_name_reader::parse_sheet_names;
 use crate::internal::stream_store::{StreamMap, get_stream};
@@ -23,6 +28,7 @@ use crate::internal::xml_readers::{
     parse_components, parse_config_names, parse_core_xml, parse_cutlist_xml, parse_keywords_xml,
     parse_mass_prop_string, parse_mass_properties, parse_property_xml, parse_sw_information,
 };
+use crate::svg_writer::{SvgOptions, write_sheet_svg};
 use crate::types::{
     BoundingEnvelope, Component, Configuration, Document, DocumentType, LengthUnit, Sheet,
     VirtualComponent,
@@ -37,13 +43,18 @@ pub struct SwxDocument {
 }
 
 impl SwxDocument {
-    /// Opens and fully parses a SolidWorks 2015+ file (`.SLDPRT`, `.SLDASM`, or `.SLDDRW`).
+    /// Opens and parses a SolidWorks file (`.SLDPRT`, `.SLDASM`, or `.SLDDRW`).
+    ///
+    /// Supports reading both modern 2015+ containers and legacy pre-2015 OLE2/CFB
+    /// containers. (In-place editing via [`crate::SwxEditor`] is supported for
+    /// modern 2015+ containers only.)
     ///
     /// # Errors
     /// Returns [`Error::Io`] if the file cannot be read, [`Error::UnsupportedFormat`]
-    /// for pre-2015 OLE2/CFB or ZIP/OPC files, or [`Error::InvalidFormat`] if the
-    /// file is empty, unrecognised, or contains no decoded streams.
-    pub fn open(path: &Path) -> Result<Self> {
+    /// for ZIP/OPC (3DExperience) files, or [`Error::InvalidFormat`] if the file is
+    /// empty, unrecognised, or contains no decoded streams.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
         let data = std::fs::read(path).map_err(|source| Error::Io {
             path: path.to_path_buf(),
             source,
@@ -52,10 +63,11 @@ impl SwxDocument {
         Self::from_bytes(&data, doc_type)
     }
 
-    /// Parses a SolidWorks 2015+ document from raw file bytes with an explicit [`DocumentType`].
+    /// Parses a SolidWorks document (modern 2015+ or legacy OLE2/CFB) from raw file
+    /// bytes with an explicit [`DocumentType`].
     ///
     /// # Errors
-    /// Returns [`Error::UnsupportedFormat`] for pre-2015 OLE2/CFB or ZIP/OPC files,
+    /// Returns [`Error::UnsupportedFormat`] for ZIP/OPC (3DExperience) files,
     /// or [`Error::InvalidFormat`] if the buffer is empty, unrecognised, or has no streams.
     pub fn from_bytes(data: &[u8], doc_type: DocumentType) -> Result<Self> {
         if data.is_empty() {
@@ -175,12 +187,189 @@ impl SwxDocument {
         &self.doc.virtual_components
     }
 
+    /// Looks up a file-level custom property by exact name.
+    #[must_use]
+    pub fn global_property(&self, name: &str) -> Option<&str> {
+        self.doc.global_properties.get(name).map(String::as_str)
+    }
+
+    /// Looks up a configuration by name (ASCII case-insensitive, matching SolidWorks).
+    #[must_use]
+    pub fn configuration_by_name(&self, name: &str) -> Option<&Configuration> {
+        self.doc
+            .configurations
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Looks up a configuration by its zero-based `Config-N` index.
+    #[must_use]
+    pub fn configuration_by_index(&self, index: i32) -> Option<&Configuration> {
+        self.doc.configurations.iter().find(|c| c.index == index)
+    }
+
+    /// Looks up a configuration-specific custom property by configuration name
+    /// (ASCII case-insensitive) and exact property name.
+    #[must_use]
+    pub fn configuration_property(&self, config_name: &str, prop_name: &str) -> Option<&str> {
+        self.configuration_by_name(config_name)?
+            .properties
+            .get(prop_name)
+            .map(String::as_str)
+    }
+
+    /// Looks up a drawing sheet by name (ASCII case-insensitive).
+    #[must_use]
+    pub fn sheet_by_name(&self, name: &str) -> Option<&Sheet> {
+        self.doc
+            .sheets
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Reads typed file-level custom properties (including formula expressions) on demand
+    /// from a modern 2015+ SolidWorks file.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`], [`Error::UnsupportedFormat`], or [`Error::InvalidFormat`].
+    pub fn read_typed_global_properties(path: impl AsRef<Path>) -> Result<Vec<TypedProperty>> {
+        let path = path.as_ref();
+        let data = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::read_typed_global_properties_from_bytes(&data)
+    }
+
+    /// Reads typed file-level custom properties from raw modern 2015+ bytes.
+    ///
+    /// # Errors
+    /// Returns [`Error::UnsupportedFormat`] or [`Error::InvalidFormat`].
+    pub fn read_typed_global_properties_from_bytes(data: &[u8]) -> Result<Vec<TypedProperty>> {
+        read_typed_stream_from_bytes(data, "docProps/custom.xml")
+    }
+
+    /// Reads typed configuration-specific custom properties (including formula expressions)
+    /// on demand from a modern 2015+ SolidWorks file.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`], [`Error::InvalidArgument`], [`Error::UnsupportedFormat`],
+    /// or [`Error::InvalidFormat`].
+    pub fn read_typed_configuration_properties(
+        path: impl AsRef<Path>,
+        config_index: i32,
+    ) -> Result<Vec<TypedProperty>> {
+        let path = path.as_ref();
+        let data = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::read_typed_configuration_properties_from_bytes(&data, config_index)
+    }
+
+    /// Reads typed configuration-specific custom properties from raw modern 2015+ bytes.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`], [`Error::UnsupportedFormat`], or [`Error::InvalidFormat`].
+    pub fn read_typed_configuration_properties_from_bytes(
+        data: &[u8],
+        config_index: i32,
+    ) -> Result<Vec<TypedProperty>> {
+        if config_index < 0 {
+            return Err(Error::InvalidArgument {
+                reason: format!("configuration index must be non-negative, got {config_index}"),
+            });
+        }
+        read_typed_stream_from_bytes(
+            data,
+            &format!("docProps/Config-{config_index}-Properties.xml"),
+        )
+    }
+
+    /// Extracts embedded Parasolid (`PS\0\0`) streams from a SolidWorks part/assembly file.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`], [`Error::UnsupportedFormat`], or [`Error::InvalidFormat`].
+    pub fn extract_parasolid_streams(path: impl AsRef<Path>) -> Result<ParasolidExtraction> {
+        let path = path.as_ref();
+        let data = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::extract_parasolid_streams_from_bytes(&data)
+    }
+
+    /// Extracts embedded Parasolid (`PS\0\0`) streams from raw SolidWorks file bytes.
+    ///
+    /// # Errors
+    /// Returns [`Error::UnsupportedFormat`] or [`Error::InvalidFormat`].
+    pub fn extract_parasolid_streams_from_bytes(data: &[u8]) -> Result<ParasolidExtraction> {
+        let inspection = inspect_container_bytes(data)?;
+        Ok(extract_parasolid_streams(&inspection))
+    }
+
+    /// Composes a cached drawing sheet from `path` and renders it directly to SVG.
+    ///
+    /// Pass `sheet_name = None` to render the first/active sheet.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`], [`Error::UnsupportedFormat`], [`Error::InvalidFormat`],
+    /// or [`Error::NotFound`] if the requested sheet cannot be rendered.
+    pub fn export_drawing_sheet_svg(
+        path: impl AsRef<Path>,
+        sheet_name: Option<&str>,
+        options: &SvgOptions,
+    ) -> Result<String> {
+        let path = path.as_ref();
+        let data = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::export_drawing_sheet_svg_from_bytes(&data, sheet_name, options)
+    }
+
+    /// Composes a cached drawing sheet from raw `.SLDDRW` bytes and renders it to SVG.
+    ///
+    /// # Errors
+    /// Returns [`Error::UnsupportedFormat`], [`Error::InvalidFormat`], or [`Error::NotFound`].
+    pub fn export_drawing_sheet_svg_from_bytes(
+        data: &[u8],
+        sheet_name: Option<&str>,
+        options: &SvgOptions,
+    ) -> Result<String> {
+        let inspection = inspect_container_bytes(data)?;
+        let stream_slice = |name: &str| -> &[u8] {
+            inspection
+                .streams
+                .iter()
+                .find(|s| s.selected_as_primary && s.name == name)
+                .map_or(&[], |s| s.decoded_data.as_slice())
+        };
+        let sketch_bitmap = inspection
+            .streams
+            .iter()
+            .find(|s| s.selected_as_primary && s.name.starts_with("Contents/SketchBitmap"))
+            .map_or(&[][..], |s| s.decoded_data.as_slice());
+        let streams = CachedSheetStreams {
+            keywords: stream_slice("swXmlContents/KeyWords"),
+            definition: stream_slice("Contents/Definition"),
+            vb_lists: stream_slice("Contents/VBLists"),
+            tables: stream_slice("swXmlContents/Tables"),
+            display_lists: stream_slice("Contents/DisplayLists"),
+            sketch_bitmap,
+            printing: stream_slice("Contents/Printing"),
+        };
+        let sheet = read_cached_sheet(&streams, sheet_name.unwrap_or(""))?;
+        write_sheet_svg(&sheet, *options)
+    }
+
     /// Lists simple 3rd-party stream names (`ThirdPty/<name>`) on demand without
     /// inflating unrelated streams. Supports both modern 2015+ and legacy OLE2 files.
     ///
     /// # Errors
     /// Returns [`Error::Io`], [`Error::UnsupportedFormat`], or [`Error::InvalidFormat`].
-    pub fn list_third_party_streams(path: &Path) -> Result<Vec<String>> {
+    pub fn list_third_party_streams(path: impl AsRef<Path>) -> Result<Vec<String>> {
+        let path = path.as_ref();
         let data = std::fs::read(path).map_err(|source| Error::Io {
             path: path.to_path_buf(),
             source,
@@ -202,7 +391,8 @@ impl SwxDocument {
     /// # Errors
     /// Returns [`Error::Io`], [`Error::InvalidArgument`], [`Error::UnsupportedFormat`],
     /// or [`Error::InvalidFormat`].
-    pub fn read_third_party_stream(path: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    pub fn read_third_party_stream(path: impl AsRef<Path>, name: &str) -> Result<Option<Vec<u8>>> {
+        let path = path.as_ref();
         let data = std::fs::read(path).map_err(|source| Error::Io {
             path: path.to_path_buf(),
             source,
@@ -223,7 +413,8 @@ impl SwxDocument {
     ///
     /// # Errors
     /// Returns [`Error::Io`], [`Error::UnsupportedFormat`], or [`Error::InvalidFormat`].
-    pub fn list_third_party_storage_stores(path: &Path) -> Result<Vec<String>> {
+    pub fn list_third_party_storage_stores(path: impl AsRef<Path>) -> Result<Vec<String>> {
+        let path = path.as_ref();
         let data = std::fs::read(path).map_err(|source| Error::Io {
             path: path.to_path_buf(),
             source,
@@ -247,9 +438,10 @@ impl SwxDocument {
     /// Returns [`Error::Io`], [`Error::InvalidArgument`], [`Error::UnsupportedFormat`],
     /// or [`Error::InvalidFormat`].
     pub fn read_third_party_storage_store(
-        path: &Path,
+        path: impl AsRef<Path>,
         store_name: &str,
     ) -> Result<Option<BTreeMap<String, Vec<u8>>>> {
+        let path = path.as_ref();
         let data = std::fs::read(path).map_err(|source| Error::Io {
             path: path.to_path_buf(),
             source,
@@ -266,6 +458,34 @@ impl SwxDocument {
         store_name: &str,
     ) -> Result<Option<BTreeMap<String, Vec<u8>>>> {
         read_third_party_storage_store_from_bytes(data, store_name)
+    }
+}
+
+fn read_typed_stream_from_bytes(data: &[u8], stream_name: &str) -> Result<Vec<TypedProperty>> {
+    if data.is_empty() {
+        return Err(Error::InvalidFormat {
+            reason: "input file is empty".to_owned(),
+        });
+    }
+    if is_zip_opc(data) {
+        return Err(Error::UnsupportedFormat {
+            reason: "ZIP/OPC (3DExperience) format is not yet supported".to_owned(),
+        });
+    }
+    if is_ole2(data) {
+        return Err(Error::UnsupportedFormat {
+            reason: "typed OOXML property reads are only available for modern 2015+ containers"
+                .to_owned(),
+        });
+    }
+    if !is_modern_swx(data) {
+        return Err(Error::InvalidFormat {
+            reason: "unrecognised SolidWorks container format".to_owned(),
+        });
+    }
+    match read_single_modern_stream(data, stream_name) {
+        Some(bytes) => parse_typed_properties_xml(&bytes),
+        None => Ok(Vec::new()),
     }
 }
 
