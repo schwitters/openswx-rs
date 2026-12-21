@@ -28,6 +28,12 @@ pub struct ReferenceReplacementReport {
     pub display_lists_hits: usize,
     /// Replacements made in `SwDocContentMgr/SwDocContentMgrInfo`.
     pub doc_content_mgr_hits: usize,
+    /// Replacements made in `Contents/Definition`.
+    pub definition_hits: usize,
+    /// Replacements made in `Contents/VBLists`.
+    pub vblists_hits: usize,
+    /// Replacements made in `docProps/ISolidWorksInformation.xml`.
+    pub sw_info_hits: usize,
 }
 
 impl ReferenceReplacementReport {
@@ -41,6 +47,9 @@ impl ReferenceReplacementReport {
             .saturating_add(self.model_header_hits)
             .saturating_add(self.display_lists_hits)
             .saturating_add(self.doc_content_mgr_hits)
+            .saturating_add(self.definition_hits)
+            .saturating_add(self.vblists_hits)
+            .saturating_add(self.sw_info_hits)
     }
 }
 
@@ -109,36 +118,89 @@ pub(crate) fn replace_keywords_path(
         return (stream_bytes.to_vec(), 0);
     };
 
-    let mut ranges = Vec::new();
+    let old_bare = windows_file_name(old_path);
+    let new_bare = windows_file_name(new_path);
+    let old_has_dir = old_bare.len() < old_path.len();
+
+    let mut replacements: Vec<(std::ops::Range<usize>, &str)> = Vec::new();
     for node in doc.descendants() {
         if node.is_element() && node.tag_name().name() == "View" {
             for child in node.children().filter(|c| c.is_text()) {
-                if let Some(t) = child.text()
-                    && t.trim().eq_ignore_ascii_case(old_path)
+                let Some(t) = child.text() else {
+                    continue;
+                };
+                let trimmed = t.trim();
+                if trimmed.eq_ignore_ascii_case(old_path) {
+                    replacements.push((child.range(), new_path));
+                } else if old_has_dir
+                    && !old_bare.is_empty()
+                    && !new_bare.is_empty()
+                    && trimmed.eq_ignore_ascii_case(old_bare)
                 {
-                    ranges.push(child.range());
+                    replacements.push((child.range(), new_bare));
                 }
             }
         }
     }
-    if ranges.is_empty() {
+    if replacements.is_empty() {
         return (stream_bytes.to_vec(), 0);
     }
 
-    let mut escaped_new = String::new();
-    push_xml_escaped(&mut escaped_new, new_path);
-
     let mut patched = text.to_owned();
-    let hits = ranges.len();
-    for range in ranges.into_iter().rev() {
+    let hits = replacements.len();
+    for (range, replacement) in replacements.into_iter().rev() {
         if range.start <= range.end && range.end <= patched.len() {
-            patched.replace_range(range, &escaped_new);
+            let mut escaped = String::new();
+            push_xml_escaped(&mut escaped, replacement);
+            patched.replace_range(range, &escaped);
         }
     }
 
     let mut out = Vec::with_capacity(prefix.len().saturating_add(patched.len()));
     out.extend_from_slice(prefix);
     out.extend_from_slice(patched.as_bytes());
+    (out, hits)
+}
+
+/// Replaces ASCII case-insensitive occurrences of `old_path` (in raw or XML-escaped form)
+/// inside `docProps/ISolidWorksInformation.xml`.
+pub(crate) fn replace_sw_information_path(
+    xml_bytes: &[u8],
+    old_path: &str,
+    new_path: &str,
+) -> (Vec<u8>, usize) {
+    let Ok(text) = std::str::from_utf8(xml_bytes) else {
+        return (xml_bytes.to_vec(), 0);
+    };
+    let mut escaped_old = String::new();
+    push_xml_escaped(&mut escaped_old, old_path);
+    let mut escaped_new = String::new();
+    push_xml_escaped(&mut escaped_new, new_path);
+
+    let needle = escaped_old.as_bytes();
+    if needle.is_empty() {
+        return (xml_bytes.to_vec(), 0);
+    }
+    let hay = text.as_bytes();
+    let mut out = Vec::with_capacity(hay.len());
+    let mut cursor = 0usize;
+    let mut hits = 0usize;
+
+    while cursor < hay.len() {
+        if hay
+            .get(cursor..cursor.saturating_add(needle.len()))
+            .is_some_and(|w| w.eq_ignore_ascii_case(needle))
+        {
+            out.extend_from_slice(escaped_new.as_bytes());
+            cursor = cursor.saturating_add(needle.len());
+            hits = hits.saturating_add(1);
+        } else {
+            if let Some(&b) = hay.get(cursor) {
+                out.push(b);
+            }
+            cursor = cursor.saturating_add(1);
+        }
+    }
     (out, hits)
 }
 
@@ -351,8 +413,12 @@ fn patch_preceding_length_prefix(out: &mut [u8], old_units: usize, new_units: us
     }
 }
 
+fn windows_file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
 fn windows_file_stem(path: &str) -> &str {
-    let file_name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let file_name = windows_file_name(path);
     match file_name.rfind('.') {
         Some(dot) if dot > 0 => file_name.get(..dot).unwrap_or(file_name),
         _ => file_name,

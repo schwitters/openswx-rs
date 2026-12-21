@@ -14,7 +14,7 @@ use crate::internal::modern_writer::ModernEnvelope;
 use crate::internal::property_writer::{remove_property_xml, upsert_property_xml};
 use crate::internal::reference_writer::{
     replace_compinstancetree_path, replace_header2_path, replace_keywords_path,
-    upsert_replace_ref_stream,
+    replace_sw_information_path, upsert_replace_ref_stream,
 };
 use crate::internal::third_party::{
     THIRD_PARTY_PREFIX, THIRD_PARTY_STORE_STREAM, decode_storage_store_blob,
@@ -267,6 +267,29 @@ impl SwxEditor {
             old_path,
             new_path,
         )?;
+        report.definition_hits =
+            self.patch_binary_ref_stream("Contents/Definition", old_path, new_path)?;
+        report.vblists_hits =
+            self.patch_binary_ref_stream("Contents/VBLists", old_path, new_path)?;
+        if let Some(bytes) = self.envelope.stream("docProps/ISolidWorksInformation.xml") {
+            let (patched, hits) = replace_sw_information_path(bytes, old_path, new_path);
+            if hits > 0 {
+                self.envelope
+                    .set_stream("docProps/ISolidWorksInformation.xml", patched)?;
+                report.sw_info_hits = hits;
+            }
+        }
+        self.upsert_replace_ref(old_path, new_path, &mut report)?;
+
+        Ok(report)
+    }
+
+    fn upsert_replace_ref(
+        &mut self,
+        old_path: &str,
+        new_path: &str,
+        report: &mut ReferenceReplacementReport,
+    ) -> Result<()> {
         let existing_rr = self.envelope.stream("SwDocMgrTempStorage/ReplaceRef");
         if existing_rr.is_some() || report.total() > 0 {
             let (patched, hits) = upsert_replace_ref_stream(existing_rr, old_path, new_path);
@@ -281,8 +304,7 @@ impl SwxEditor {
                 report.replace_ref_hits = hits;
             }
         }
-
-        Ok(report)
+        Ok(())
     }
 
     /// Returns the uncompressed bytes of stream `name`, if present.
