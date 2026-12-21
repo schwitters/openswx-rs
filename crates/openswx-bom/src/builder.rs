@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use openswx::{Component, Configuration, CutListItem, Document, DocumentType};
 
 use crate::config::{AggregationMode, BomConfig, DrawingMode};
 use crate::error::{BomError, Result};
 use crate::model::{BomDiagnostic, BomNode, BomResult, DiagnosticSeverity};
-use crate::resolver::{DocumentResolver, extract_filename};
+use crate::resolver::{DocumentResolver, ResolveError, extract_filename};
 use crate::validator::{check_drawing_view_consistency, validate_bom_tree};
 
 const PART_IN_PART_GUID_PROP: &str = "5ADABB403F1A11E2A25F0800200C9A66";
@@ -49,11 +50,14 @@ where
     F: FnMut(&mut BomNode),
 {
     let entry_str = entry_path.to_string_lossy().into_owned();
-    let (resolved_path, entry_doc) = resolver
-        .resolve(&entry_str, entry_path.parent())
-        .ok_or_else(|| BomError::InvalidEntry {
-            reason: format!("entry document not found: '{entry_str}'"),
-        })?;
+    let entry_resolved =
+        resolver
+            .resolve(&entry_str, None)?
+            .ok_or_else(|| BomError::InvalidEntry {
+                reason: format!("entry document not found: '{entry_str}'"),
+            })?;
+    let resolved_path = entry_resolved.path;
+    let entry_doc = entry_resolved.document;
 
     let drawing_diags =
         check_drawing_view_consistency(&resolved_path, &entry_doc, config, resolver);
@@ -68,9 +72,16 @@ where
     {
         build_multi_model_drawing(&resolved_path, &entry_doc, &mut state)?
     } else {
-        let (root_path, root_doc, config_name) =
+        let (root_path, root_doc, explicit_cfg) =
             resolve_root_model(&resolved_path, &entry_doc, state.config, state.resolver)?;
-        build_node(&root_path, &root_doc, &config_name, None, &mut state, 0)?
+        build_node(
+            &root_path,
+            &root_doc,
+            explicit_cfg.as_deref(),
+            None,
+            &mut state,
+            0,
+        )?
     };
 
     apply_callback_bottom_up(&mut root, item_callback);
@@ -138,37 +149,61 @@ fn populate_drawing_children(
             if !seen.insert(key) {
                 continue;
             }
-            if let Some((model_path, model_doc)) = state
+            match state
                 .resolver
                 .resolve(&view.referenced_document, drawing_path.parent())
             {
-                let cfg_name = if view.referenced_configuration.is_empty() {
-                    default_config_name(&model_doc)
-                } else {
-                    view.referenced_configuration.clone()
-                };
-                let child = build_node(
-                    &model_path,
-                    &model_doc,
-                    &cfg_name,
-                    Some(view.referenced_document.clone()),
-                    state,
-                    1,
-                )?;
-                root.children.push(child);
-            } else {
-                root.children.push(missing_drawing_model_node(
-                    &view.referenced_document,
-                    &view.referenced_configuration,
-                ));
+                Ok(Some(resolved)) => {
+                    let explicit_cfg = (!view.referenced_configuration.is_empty())
+                        .then_some(view.referenced_configuration.as_str());
+                    let child = build_node(
+                        &resolved.path,
+                        &resolved.document,
+                        explicit_cfg,
+                        Some(view.referenced_document.clone()),
+                        state,
+                        1,
+                    )?;
+                    root.children.push(child);
+                }
+                Ok(None) => {
+                    root.children.push(missing_drawing_model_node(
+                        &view.referenced_document,
+                        &view.referenced_configuration,
+                        None,
+                    ));
+                }
+                Err(err) => {
+                    root.children.push(missing_drawing_model_node(
+                        &view.referenced_document,
+                        &view.referenced_configuration,
+                        Some(&err),
+                    ));
+                }
             }
         }
     }
     Ok(())
 }
 
-fn missing_drawing_model_node(win_path: &str, cfg_name: &str) -> BomNode {
+fn missing_drawing_model_node(
+    win_path: &str,
+    cfg_name: &str,
+    error: Option<&ResolveError>,
+) -> BomNode {
     let name = extract_filename(win_path).unwrap_or(win_path).to_owned();
+    let (code, message) = match error {
+        Some(ResolveError::Ambiguous { .. }) => ("ambiguous_reference", format!("{error:?}")),
+        Some(err) => ("resolve_error", err.to_string()),
+        None => (
+            "missing_reference",
+            format!("referenced drawing model '{win_path}' not found"),
+        ),
+    };
+    let message = match error {
+        Some(err) => err.to_string(),
+        None => message,
+    };
     BomNode {
         name,
         number: String::new(),
@@ -189,8 +224,8 @@ fn missing_drawing_model_node(win_path: &str, cfg_name: &str) -> BomNode {
         fields: BTreeMap::new(),
         diagnostics: vec![BomDiagnostic {
             severity: DiagnosticSeverity::Error,
-            code: "missing_reference".to_owned(),
-            message: format!("referenced drawing model '{win_path}' not found"),
+            code: code.to_owned(),
+            message,
         }],
         children: Vec::new(),
     }
@@ -198,31 +233,27 @@ fn missing_drawing_model_node(win_path: &str, cfg_name: &str) -> BomNode {
 
 fn resolve_root_model(
     entry_path: &Path,
-    entry_doc: &Document,
+    entry_doc: &Arc<Document>,
     config: &BomConfig,
     resolver: &mut dyn DocumentResolver,
-) -> Result<(PathBuf, Document, String)> {
+) -> Result<(PathBuf, Arc<Document>, Option<String>)> {
     match entry_doc.doc_type {
         DocumentType::Drawing => resolve_drawing_root(entry_path, entry_doc, resolver),
         DocumentType::Assembly => {
-            let cfg_name = config
-                .configuration_name
-                .clone()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| default_config_name(entry_doc));
-            Ok((entry_path.to_path_buf(), entry_doc.clone(), cfg_name))
+            let explicit = config.configuration_name.clone().filter(|s| !s.is_empty());
+            Ok((entry_path.to_path_buf(), Arc::clone(entry_doc), explicit))
         }
         DocumentType::Part => {
-            let cfg_name = if let Some(explicit) = config
+            let explicit = if let Some(explicit) = config
                 .configuration_name
                 .as_deref()
                 .filter(|s| !s.is_empty())
             {
-                explicit.to_owned()
+                Some(explicit.to_owned())
             } else {
                 resolve_part_config(entry_path, entry_doc, config)?
             };
-            Ok((entry_path.to_path_buf(), entry_doc.clone(), cfg_name))
+            Ok((entry_path.to_path_buf(), Arc::clone(entry_doc), explicit))
         }
     }
 }
@@ -231,7 +262,7 @@ fn resolve_drawing_root(
     drawing_path: &Path,
     drawing: &Document,
     resolver: &mut dyn DocumentResolver,
-) -> Result<(PathBuf, Document, String)> {
+) -> Result<(PathBuf, Arc<Document>, Option<String>)> {
     let sheet = drawing
         .sheets
         .first()
@@ -265,20 +296,20 @@ fn resolve_drawing_root(
     let (model_ref, cfg_name) = first_ref.ok_or_else(|| BomError::InvalidEntry {
         reason: format!("drawing sheet '{}' references no model", sheet.name),
     })?;
-    let (model_path, model_doc) = resolver
-        .resolve(model_ref, drawing_path.parent())
+    let resolved = resolver
+        .resolve(model_ref, drawing_path.parent())?
         .ok_or_else(|| BomError::InvalidEntry {
             reason: format!("referenced drawing model '{model_ref}' not found"),
         })?;
-    let selected_cfg = if cfg_name.is_empty() {
-        default_config_name(&model_doc)
-    } else {
-        cfg_name.to_owned()
-    };
-    Ok((model_path, model_doc, selected_cfg))
+    let explicit_cfg = (!cfg_name.is_empty()).then_some(cfg_name.to_owned());
+    Ok((resolved.path, resolved.document, explicit_cfg))
 }
 
-fn resolve_part_config(part_path: &Path, part: &Document, config: &BomConfig) -> Result<String> {
+fn resolve_part_config(
+    part_path: &Path,
+    part: &Document,
+    config: &BomConfig,
+) -> Result<Option<String>> {
     let fields = map_properties(&part.global_properties, config);
     if let Some(kind) = fields.get("kind")
         && let Some(enf) = config
@@ -287,28 +318,64 @@ fn resolve_part_config(part_path: &Path, part: &Document, config: &BomConfig) ->
             .find(|e| e.kind.eq_ignore_ascii_case(kind))
     {
         if find_configuration(part, &enf.config_name).is_some() {
-            return Ok(enf.config_name.clone());
+            return Ok(Some(enf.config_name.clone()));
         }
         return Err(BomError::ConfigNotFound {
             config_name: enf.config_name.clone(),
             document: part_path.display().to_string(),
         });
     }
-    Ok(default_config_name(part))
+    Ok(None)
+}
+
+fn select_configuration(
+    doc_path: &Path,
+    doc: &Document,
+    explicit_config: Option<&str>,
+    depth: usize,
+) -> Result<(Configuration, Option<BomDiagnostic>)> {
+    if let Some(req) = explicit_config.filter(|s| !s.is_empty()) {
+        if let Some(found) = find_configuration(doc, req) {
+            return Ok((found.clone(), None));
+        }
+        if depth == 0 {
+            return Err(BomError::ConfigNotFound {
+                config_name: req.to_owned(),
+                document: doc_path.display().to_string(),
+            });
+        }
+        let diag = BomDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: "missing_configuration".to_owned(),
+            message: format!(
+                "configuration '{req}' not found in '{}'",
+                doc_path.display()
+            ),
+        };
+        return Ok((
+            Configuration {
+                name: req.to_owned(),
+                ..Configuration::default()
+            },
+            Some(diag),
+        ));
+    }
+    Ok((
+        doc.configurations.first().cloned().unwrap_or_default(),
+        None,
+    ))
 }
 
 fn build_node(
     doc_path: &Path,
     doc: &Document,
-    config_name: &str,
+    explicit_config: Option<&str>,
     windows_path: Option<String>,
     state: &mut BuildState<'_>,
     depth: usize,
 ) -> Result<BomNode> {
-    let cfg = find_configuration(doc, config_name)
-        .or_else(|| doc.configurations.first())
-        .cloned()
-        .unwrap_or_default();
+    let (cfg, cfg_diag) = select_configuration(doc_path, doc, explicit_config, depth)?;
+    let missing_cfg = cfg_diag.is_some();
 
     let mut merged_props = doc.global_properties.clone();
     for (k, v) in &cfg.properties {
@@ -343,11 +410,11 @@ fn build_node(
         is_synthesized: false,
         is_missing: false,
         fields,
-        diagnostics: Vec::new(),
+        diagnostics: cfg_diag.into_iter().collect(),
         children: Vec::new(),
     };
 
-    if apply_kind_pre_rules(&mut node, state.config) {
+    if missing_cfg || apply_kind_pre_rules(&mut node, state.config) {
         return Ok(node);
     }
 
@@ -404,20 +471,27 @@ fn process_assembly_component(
     if comp.path.is_empty() {
         return Ok(());
     }
-    let Some((child_path, child_doc)) = state.resolver.resolve(&comp.path, parent_path.parent())
-    else {
-        parent_node.children.push(missing_component_node(comp));
-        return Ok(());
+    let resolved = match state.resolver.resolve(&comp.path, parent_path.parent()) {
+        Ok(Some(resolved)) => resolved,
+        Ok(None) => {
+            parent_node
+                .children
+                .push(missing_component_node(comp, None));
+            return Ok(());
+        }
+        Err(err) => {
+            parent_node
+                .children
+                .push(missing_component_node(comp, Some(&err)));
+            return Ok(());
+        }
     };
-    let child_cfg = if comp.configuration_name.is_empty() {
-        default_config_name(&child_doc)
-    } else {
-        comp.configuration_name.clone()
-    };
+    let child_cfg =
+        (!comp.configuration_name.is_empty()).then_some(comp.configuration_name.as_str());
     let child_node = build_node(
-        &child_path,
-        &child_doc,
-        &child_cfg,
+        &resolved.path,
+        &resolved.document,
+        child_cfg,
         Some(comp.path.clone()),
         state,
         depth.saturating_add(1),
@@ -567,13 +641,24 @@ fn attach_material_child(parent: &mut BomNode, mat_kind: &str) {
     });
 }
 
-fn missing_component_node(comp: &Component) -> BomNode {
+fn missing_component_node(comp: &Component, error: Option<&ResolveError>) -> BomNode {
     let raw_name = extract_filename(&comp.path).unwrap_or(&comp.name);
     let name = strip_instance_suffix(raw_name).to_owned();
     let doc_type = if name.to_ascii_lowercase().ends_with(".sldasm") {
         DocumentType::Assembly
     } else {
         DocumentType::Part
+    };
+    let (code, message) = match error {
+        Some(ResolveError::Ambiguous { .. }) => (
+            "ambiguous_reference",
+            error.map_or_else(String::new, ToString::to_string),
+        ),
+        Some(err) => ("resolve_error", err.to_string()),
+        None => (
+            "missing_reference",
+            format!("referenced document '{}' not found", comp.path),
+        ),
     };
     BomNode {
         name,
@@ -595,8 +680,8 @@ fn missing_component_node(comp: &Component) -> BomNode {
         fields: BTreeMap::new(),
         diagnostics: vec![BomDiagnostic {
             severity: DiagnosticSeverity::Error,
-            code: "missing_reference".to_owned(),
-            message: format!("referenced document '{}' not found", comp.path),
+            code: code.to_owned(),
+            message,
         }],
         children: Vec::new(),
     }
@@ -665,12 +750,6 @@ fn parse_dim(raw: Option<&String>) -> Option<f64> {
         return None;
     }
     s.replace(',', ".").parse::<f64>().ok()
-}
-
-fn default_config_name(doc: &Document) -> String {
-    doc.configurations
-        .first()
-        .map_or_else(String::new, |c| c.name.clone())
 }
 
 fn find_configuration<'a>(doc: &'a Document, name: &str) -> Option<&'a Configuration> {

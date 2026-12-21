@@ -414,3 +414,130 @@ fn third_party_streams_and_storage_stores_crud_roundtrip() {
         Some(store_b)
     );
 }
+
+#[test]
+fn unreadable_property_streams_fail_without_discarding_bytes() {
+    let cases: [(&str, &[u8]); 3] = [
+        ("invalid_utf8", &[0xFF, 0xFE, 0x00, 0x80]),
+        (
+            "truncated_xml",
+            b"<Properties><propertySection name=\"UserDefinedProperties\">",
+        ),
+        ("wrong_root", b"<NotProperties><item/></NotProperties>"),
+    ];
+    for (label, bad_bytes) in cases {
+        let container = build_modern_container(&[
+            ("docProps/custom.xml", bad_bytes),
+            ("docProps/Config-0-Properties.xml", bad_bytes),
+        ]);
+        let mut editor = SwxEditor::from_bytes(&container).expect("open editor");
+        assert!(
+            matches!(
+                editor.set_global_property("NewKey", "Val"),
+                Err(Error::InvalidFormat { .. })
+            ),
+            "global upsert should fail for {label}"
+        );
+        assert!(
+            matches!(
+                editor.remove_global_property("NewKey"),
+                Err(Error::InvalidFormat { .. })
+            ),
+            "global remove should fail for {label}"
+        );
+        assert!(
+            matches!(
+                editor.set_configuration_property(0, "NewKey", "Val"),
+                Err(Error::InvalidFormat { .. })
+            ),
+            "config upsert should fail for {label}"
+        );
+        assert!(
+            matches!(
+                editor.remove_configuration_property(0, "NewKey"),
+                Err(Error::InvalidFormat { .. })
+            ),
+            "config remove should fail for {label}"
+        );
+        assert_eq!(
+            editor.stream("docProps/custom.xml"),
+            Some(bad_bytes),
+            "global stream must stay unchanged for {label}"
+        );
+        assert_eq!(
+            editor.stream("docProps/Config-0-Properties.xml"),
+            Some(bad_bytes),
+            "config stream must stay unchanged for {label}"
+        );
+    }
+}
+
+#[test]
+fn rejects_invalid_xml_control_chars_and_preserves_existing_properties() {
+    let base = build_modern_container(&[("docProps/custom.xml", b"<Properties/>")]);
+    let mut editor = SwxEditor::from_bytes(&base).expect("open editor");
+    editor
+        .set_global_property("Safe", "Ümlaut € <A&B> \"1\" '2'")
+        .expect("valid unicode and xml punctuation");
+
+    assert!(matches!(
+        editor.set_global_property("Bad\u{0001}Name", "ok"),
+        Err(Error::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        editor.set_global_property("Other", "val\u{0001}bad"),
+        Err(Error::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        editor.set_configuration_property(0, "CfgBad", "x\u{0000}y"),
+        Err(Error::InvalidArgument { .. })
+    ));
+
+    let saved = editor.to_bytes().expect("serialize");
+    let doc = SwxDocument::from_bytes(&saved, DocumentType::Part).expect("parse");
+    assert_eq!(
+        doc.global_properties().get("Safe").map(String::as_str),
+        Some("Ümlaut € <A&B> \"1\" '2'")
+    );
+    assert!(!doc.global_properties().contains_key("Other"));
+}
+
+#[test]
+fn atomic_save_replaces_existing_file_and_cleans_up_temp_files() {
+    let dir = std::env::temp_dir().join(format!("openswx_atomic_save_{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let target = dir.join("Part.SLDPRT");
+
+    let initial = build_sample_part_with_properties();
+    std::fs::write(&target, &initial).expect("write initial");
+
+    let mut editor = SwxEditor::open(&target).expect("open target");
+    editor
+        .set_global_property("Author", "AtomicSave")
+        .expect("set prop");
+    editor.save(&target).expect("atomic save");
+
+    let doc = SwxDocument::open(&target).expect("reopen saved");
+    assert_eq!(
+        doc.global_properties().get("Author").map(String::as_str),
+        Some("AtomicSave")
+    );
+
+    // Ensure no leftover temporary files remain in the target directory.
+    let entries: Vec<String> = std::fs::read_dir(&dir)
+        .expect("read dir")
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(ToOwned::to_owned))
+        .collect();
+    assert_eq!(entries, vec!["Part.SLDPRT".to_owned()]);
+
+    // Saving into a nonexistent directory fails cleanly without touching the original file.
+    let missing_dir_target = dir.join("does_not_exist").join("Out.SLDPRT");
+    assert!(matches!(
+        editor.save(&missing_dir_target),
+        Err(Error::Io { .. })
+    ));
+
+    drop(std::fs::remove_dir_all(&dir));
+}

@@ -80,6 +80,31 @@ struct StoredProperty {
     expression: Option<String>,
 }
 
+/// Validates that `text` contains only characters permitted by XML 1.0
+/// (`#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`).
+pub(crate) fn validate_xml_text(label: &str, text: &str) -> Result<()> {
+    for ch in text.chars() {
+        let valid = matches!(
+            ch,
+            '\u{0009}'
+                | '\u{000A}'
+                | '\u{000D}'
+                | '\u{0020}'..='\u{D7FF}'
+                | '\u{E000}'..='\u{FFFD}'
+                | '\u{10000}'..='\u{10FFFF}'
+        );
+        if !valid {
+            return Err(Error::InvalidArgument {
+                reason: format!(
+                    "{label} contains invalid XML 1.0 character U+{:04X}",
+                    u32::from(ch)
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Inserts or updates `name` in a SolidWorks custom/configuration property XML stream.
 pub(crate) fn upsert_property_xml(
     existing_xml: Option<&[u8]>,
@@ -92,8 +117,14 @@ pub(crate) fn upsert_property_xml(
             reason: "property name must not be empty".to_owned(),
         });
     }
-    let mut props = existing_xml.map(read_stored_properties).unwrap_or_default();
+    validate_xml_text("property name", name)?;
     let (vt_tag, raw_value) = encode_property_value(value);
+    validate_xml_text("property value", &raw_value)?;
+
+    let mut props = match existing_xml {
+        None | Some([]) => Vec::new(),
+        Some(bytes) => read_stored_properties(bytes)?,
+    };
 
     if let Some(existing) = props.iter_mut().find(|p| p.name == name) {
         existing.vt_tag = vt_tag;
@@ -119,20 +150,24 @@ pub(crate) fn upsert_property_xml(
 
 /// Removes `name` from a SolidWorks custom/configuration property XML stream.
 ///
-/// Returns `Some(updated_xml)` if the property existed and was removed, or `None`
-/// if the property was not present.
+/// Returns `Ok(Some(updated_xml))` if the property existed and was removed,
+/// `Ok(None)` if the property was not present, or `Err(Error::InvalidFormat)`
+/// if the existing stream cannot be parsed.
 pub(crate) fn remove_property_xml(
     existing_xml: &[u8],
     is_config_stream: bool,
     name: &str,
-) -> Option<Vec<u8>> {
-    let mut props = read_stored_properties(existing_xml);
+) -> Result<Option<Vec<u8>>> {
+    if existing_xml.is_empty() {
+        return Ok(None);
+    }
+    let mut props = read_stored_properties(existing_xml)?;
     let before = props.len();
     props.retain(|p| p.name != name);
     if props.len() == before {
-        return None;
+        return Ok(None);
     }
-    Some(render_property_xml(&props, is_config_stream))
+    Ok(Some(render_property_xml(&props, is_config_stream)))
 }
 
 fn encode_property_value(value: &PropertyValue) -> (String, String) {
@@ -151,14 +186,20 @@ fn encode_property_value(value: &PropertyValue) -> (String, String) {
     }
 }
 
-fn read_stored_properties(xml_bytes: &[u8]) -> Vec<StoredProperty> {
-    let Ok(text) = std::str::from_utf8(xml_bytes) else {
-        return Vec::new();
-    };
+fn read_stored_properties(xml_bytes: &[u8]) -> Result<Vec<StoredProperty>> {
+    let text = std::str::from_utf8(xml_bytes).map_err(|_| Error::InvalidFormat {
+        reason: "property XML stream is not valid UTF-8".to_owned(),
+    })?;
     let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let Ok(doc) = XmlDocument::parse(trimmed) else {
-        return Vec::new();
-    };
+    let doc = XmlDocument::parse(trimmed).map_err(|e| Error::InvalidFormat {
+        reason: format!("failed to parse property XML stream: {e}"),
+    })?;
+    let root_name = doc.root_element().tag_name().name();
+    if !matches!(root_name, "Properties" | "ConfigProperties" | "properties") {
+        return Err(Error::InvalidFormat {
+            reason: format!("unexpected property XML root element '<{root_name}>'"),
+        });
+    }
     let mut out = Vec::new();
     let mut expressions: BTreeMap<u32, String> = BTreeMap::new();
     let mut seen_names = BTreeMap::new();
@@ -190,7 +231,7 @@ fn read_stored_properties(xml_bytes: &[u8]) -> Vec<StoredProperty> {
             prop.expression = Some(expr);
         }
     }
-    out
+    Ok(out)
 }
 
 fn collect_property_node(
@@ -342,10 +383,16 @@ mod tests {
         assert_eq!(parsed.get("PartNo").map(String::as_str), Some("REV-2"));
         assert_eq!(parsed.get("Weight").map(String::as_str), Some("12.5"));
 
-        let xml4 = remove_property_xml(&xml3, false, "Weight").unwrap();
+        let xml4 = remove_property_xml(&xml3, false, "Weight")
+            .unwrap()
+            .unwrap();
         let parsed2 = parse_property_xml(&xml4);
         assert_eq!(parsed2.get("PartNo").map(String::as_str), Some("REV-2"));
         assert!(!parsed2.contains_key("Weight"));
-        assert!(remove_property_xml(&xml4, false, "Missing").is_none());
+        assert!(
+            remove_property_xml(&xml4, false, "Missing")
+                .unwrap()
+                .is_none()
+        );
     }
 }

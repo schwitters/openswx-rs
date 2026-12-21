@@ -6,12 +6,17 @@
 //! its original outer header and container signature tokens.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
 use crate::internal::cutlist_writer::{remove_cutlist_property_xml, upsert_cutlist_property_xml};
 use crate::internal::modern_writer::ModernEnvelope;
-use crate::internal::property_writer::{remove_property_xml, upsert_property_xml};
+use crate::internal::property_writer::{
+    remove_property_xml, upsert_property_xml, validate_xml_text,
+};
 use crate::internal::reference_writer::{
     replace_compinstancetree_path, replace_header2_path, replace_keywords_path,
     replace_sw_information_path, upsert_replace_ref_stream,
@@ -76,12 +81,13 @@ impl SwxEditor {
     /// Returns `Ok(true)` if the property existed and was removed, or `Ok(false)` if absent.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidArgument`] if updating the stream fails.
+    /// Returns [`Error::InvalidFormat`] if `docProps/custom.xml` is unreadable, or
+    /// [`Error::InvalidArgument`] if updating the stream fails.
     pub fn remove_global_property(&mut self, name: &str) -> Result<bool> {
         let Some(existing) = self.envelope.stream("docProps/custom.xml") else {
             return Ok(false);
         };
-        let Some(updated) = remove_property_xml(existing, false, name) else {
+        let Some(updated) = remove_property_xml(existing, false, name)? else {
             return Ok(false);
         };
         self.envelope.set_stream("docProps/custom.xml", updated)?;
@@ -116,7 +122,8 @@ impl SwxEditor {
     /// Returns `Ok(true)` if the property existed and was removed, or `Ok(false)` if absent.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidArgument`] if `config_index < 0`.
+    /// Returns [`Error::InvalidArgument`] if `config_index < 0`, or [`Error::InvalidFormat`]
+    /// if the existing configuration property stream is unreadable.
     pub fn remove_configuration_property(&mut self, config_index: i32, name: &str) -> Result<bool> {
         if config_index < 0 {
             return Err(Error::InvalidArgument {
@@ -127,7 +134,7 @@ impl SwxEditor {
         let Some(existing) = self.envelope.stream(&stream_name) else {
             return Ok(false);
         };
-        let Some(updated) = remove_property_xml(existing, true, name) else {
+        let Some(updated) = remove_property_xml(existing, true, name)? else {
             return Ok(false);
         };
         self.envelope.set_stream(&stream_name, updated)?;
@@ -230,6 +237,8 @@ impl SwxEditor {
                 reason: "reference paths must not be empty".to_owned(),
             });
         }
+        validate_xml_text("old_path", old_path)?;
+        validate_xml_text("new_path", new_path)?;
         let mut report = ReferenceReplacementReport::default();
 
         if let Some(bytes) = self.envelope.stream("swXmlContents/COMPINSTANCETREE") {
@@ -470,16 +479,101 @@ impl SwxEditor {
         self.envelope.to_bytes()
     }
 
-    /// Writes the edited container to `path` on disk.
+    /// Writes the edited container to `path` on disk atomically.
+    ///
+    /// Writes to a sibling temporary file in the destination directory, calls
+    /// `sync_all`, preserves existing file permissions when possible, and replaces
+    /// `path` without truncating the original file on write failure.
     ///
     /// # Errors
-    /// Returns [`Error::Io`] if writing fails or serialization errors from [`Self::to_bytes`].
+    /// Returns [`Error::Io`] if writing, syncing, or replacing fails, or
+    /// serialization errors from [`Self::to_bytes`].
     pub fn save(&self, path: &Path) -> Result<()> {
         let bytes = self.to_bytes()?;
-        std::fs::write(path, bytes).map_err(|source| Error::Io {
+        atomic_write_file(path, &bytes)
+    }
+}
+
+fn next_temp_path(target: &Path, suffix: &str) -> PathBuf {
+    // Relaxed ordering suffices: only uniqueness across concurrent saves is required.
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("openswx");
+    dir.join(format!(".{file_name}.{pid}.{seq}.{suffix}"))
+}
+
+fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp_path = next_temp_path(path, "tmp");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|source| Error::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+
+    if let Err(source) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        // Best-effort cleanup of the incomplete temporary file before returning the I/O error.
+        drop(std::fs::remove_file(&tmp_path));
+        return Err(Error::Io {
+            path: tmp_path,
+            source,
+        });
+    }
+    drop(file);
+
+    if let Ok(meta) = std::fs::metadata(path) {
+        let perms = meta.permissions();
+        if !perms.readonly() {
+            // Best-effort preservation of writable mode bits; ignore unsupported FS errors.
+            drop(std::fs::set_permissions(&tmp_path, perms));
+        }
+    }
+
+    if let Err(source) = replace_file_safely(&tmp_path, path) {
+        // Best-effort cleanup of the staged temporary file on replacement failure.
+        drop(std::fs::remove_file(&tmp_path));
+        return Err(Error::Io {
             path: path.to_path_buf(),
             source,
-        })
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file_safely(tmp_path: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp_path, target)
+}
+
+#[cfg(windows)]
+fn replace_file_safely(tmp_path: &Path, target: &Path) -> std::io::Result<()> {
+    if !target.exists() {
+        return std::fs::rename(tmp_path, target);
+    }
+    let backup_path = next_temp_path(target, "bak");
+    std::fs::rename(target, &backup_path)?;
+    match std::fs::rename(tmp_path, target) {
+        Ok(()) => {
+            // Best-effort removal of the backup file after successful replacement.
+            drop(std::fs::remove_file(&backup_path));
+            Ok(())
+        }
+        Err(err) => {
+            // Best-effort rollback so the original file is restored on rename failure.
+            drop(std::fs::rename(&backup_path, target));
+            Err(err)
+        }
     }
 }
 

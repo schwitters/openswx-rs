@@ -9,8 +9,9 @@ use std::path::Path;
 
 use openswx::{Component, Configuration, CutListItem, Document, DocumentType, Sheet, SheetView};
 use openswx_bom::{
-    AggregationMode, BomConfig, BomError, DrawingMode, InMemoryResolver, build_bom,
-    build_bom_with_callback, format_bom_tree,
+    AggregationMode, BomConfig, BomError, DocumentResolver, DrawingMode, FileSystemResolver,
+    InMemoryResolver, PathSubstitution, ResolveError, build_bom, build_bom_with_callback,
+    format_bom_tree,
 };
 
 fn props(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -440,4 +441,190 @@ fn path_and_config_aggregation_multi_model_drawing_and_callback() {
     assert_eq!(top.children[1].configuration, "M8x30");
     assert_eq!(top.children[1].quantity, 1);
     assert_eq!(visited_order.last().map(String::as_str), Some("Multi"));
+}
+
+#[test]
+fn explicit_and_child_missing_configurations_are_reported_not_silently_fallback() {
+    let mut resolver = build_multi_config_resolver();
+
+    // 1. Unknown explicit root configuration must fail with ConfigNotFound.
+    let bad_cfg = BomConfig {
+        configuration_name: Some("UNKNOWN".to_owned()),
+        ..BomConfig::default()
+    };
+    assert!(matches!(
+        build_bom(Path::new("Top.SLDASM"), &bad_cfg, &mut resolver),
+        Err(BomError::ConfigNotFound { config_name, .. }) if config_name == "UNKNOWN"
+    ));
+
+    // 2. Case-varied explicit root configuration succeeds.
+    let ci_cfg = BomConfig {
+        configuration_name: Some("default".to_owned()),
+        ..BomConfig::default()
+    };
+    let ok_res = build_bom(Path::new("Top.SLDASM"), &ci_cfg, &mut resolver).expect("ci config");
+    assert_eq!(ok_res.root.configuration, "Default");
+
+    // 3. Child referencing an unknown configuration records a `missing_configuration` diagnostic
+    //    and does not fall back to an unrelated configuration.
+    let mut bad_comp = comp("Screw-Bad", r"C:\Std\Screw.SLDPRT", false);
+    bad_comp.configuration_name = "NO_SUCH_CFG".to_owned();
+    resolver.insert(
+        "AssyBadChild.SLDASM",
+        Document {
+            doc_type: DocumentType::Assembly,
+            configurations: vec![Configuration {
+                name: "Default".to_owned(),
+                components: vec![bad_comp],
+                ..Configuration::default()
+            }],
+            ..Document::default()
+        },
+    );
+    let child_res = build_bom(
+        Path::new("AssyBadChild.SLDASM"),
+        &BomConfig::default(),
+        &mut resolver,
+    )
+    .expect("bom with bad child config");
+    assert_eq!(child_res.root.children.len(), 1);
+    let child = &child_res.root.children[0];
+    assert_eq!(child.configuration, "NO_SUCH_CFG");
+    assert!(
+        child
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "missing_configuration")
+    );
+
+    // 4. Document with zero configurations succeeds when no explicit config is requested.
+    resolver.insert("NoCfg.SLDPRT", Document::default());
+    let no_cfg_res = build_bom(
+        Path::new("NoCfg.SLDPRT"),
+        &BomConfig::default(),
+        &mut resolver,
+    )
+    .expect("empty config part");
+    assert!(no_cfg_res.root.configuration.is_empty());
+}
+
+#[test]
+fn filesystem_resolver_reports_open_errors_caches_arc_and_resolves_relative_subdirs() {
+    use std::sync::Arc;
+
+    let root = std::env::temp_dir().join(format!("openswx_bom_res_{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&root));
+    let asm_dir = root.join("assy");
+    let drive_dir = asm_dir.join("Drive");
+    let ambig_a = root.join("search_a");
+    let ambig_b = root.join("search_b");
+    std::fs::create_dir_all(&drive_dir).expect("mkdir drive");
+    std::fs::create_dir_all(&ambig_a).expect("mkdir search_a");
+    std::fs::create_dir_all(&ambig_b).expect("mkdir search_b");
+
+    // Place a corrupt file in `assy/Motor.SLDPRT` and a valid file in `assy/Drive/Motor.SLDPRT`.
+    std::fs::write(asm_dir.join("Motor.SLDPRT"), b"corrupt-not-solidworks").expect("write corrupt");
+
+    // Build a minimal valid modern SolidWorks part via SwxEditor.
+    let mut tmp_editor =
+        openswx::SwxEditor::from_bytes(&build_minimal_modern_part()).expect("editor");
+    tmp_editor
+        .set_global_property("PartNumber", "MOTOR-DRIVE")
+        .expect("set prop");
+    let valid_part_bytes = tmp_editor.to_bytes().expect("to_bytes");
+    std::fs::write(drive_dir.join("Motor.SLDPRT"), &valid_part_bytes).expect("write drive motor");
+    std::fs::write(ambig_a.join("Dup.SLDPRT"), &valid_part_bytes).expect("write dup a");
+    std::fs::write(ambig_b.join("Dup.SLDPRT"), &valid_part_bytes).expect("write dup b");
+
+    let mut resolver = FileSystemResolver::with_substitutions(
+        vec![ambig_a.clone(), ambig_b.clone()],
+        vec![PathSubstitution {
+            windows_prefix: r"C:\Work".to_owned(),
+            local_prefix: drive_dir.to_string_lossy().into_owned(),
+        }],
+    );
+
+    // 1. Relative reference `Drive\Motor.SLDPRT` resolves inside `asm_dir/Drive`, not `asm_dir/Motor.SLDPRT`.
+    let r1 = resolver
+        .resolve(r"Drive\Motor.SLDPRT", Some(&asm_dir))
+        .expect("resolve drive motor")
+        .expect("found");
+    assert_eq!(
+        r1.document
+            .global_properties
+            .get("PartNumber")
+            .map(String::as_str),
+        Some("MOTOR-DRIVE")
+    );
+
+    // 2. Cache hit shares the exact same Arc<Document> without cloning.
+    let r2 = resolver
+        .resolve(r"Drive\Motor.SLDPRT", Some(&asm_dir))
+        .expect("resolve cached")
+        .expect("found cached");
+    assert!(Arc::ptr_eq(&r1.document, &r2.document));
+
+    // 3. Corrupt file returns Err(ResolveError::Open), not Ok(None).
+    assert!(matches!(
+        resolver.resolve("Motor.SLDPRT", Some(&asm_dir)),
+        Err(ResolveError::Open { .. })
+    ));
+
+    // 4. Substitution prefix `C:\Work` does NOT match `C:\Work2\Motor.SLDPRT`.
+    assert!(
+        resolver
+            .resolve(r"C:\Work2\NonExistent.SLDPRT", Some(&asm_dir))
+            .expect("non-matching prefix")
+            .is_none()
+    );
+
+    // 5. Ambiguous basename across search_dirs returns Err(ResolveError::Ambiguous).
+    assert!(matches!(
+        resolver.resolve(r"C:\Missing\Dup.SLDPRT", Some(&asm_dir)),
+        Err(ResolveError::Ambiguous { matches, .. }) if matches.len() == 2
+    ));
+
+    drop(std::fs::remove_dir_all(&root));
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn build_minimal_modern_part() -> Vec<u8> {
+    let xml = b"<Properties/>";
+    let len_u16 = u16::try_from(xml.len()).expect("len");
+    // Uncompressed (stored) final raw-deflate block: BFINAL=1, BTYPE=00, LEN, NLEN, payload.
+    let mut comp = Vec::with_capacity(5usize.saturating_add(xml.len()));
+    comp.push(0x01);
+    comp.extend_from_slice(&len_u16.to_le_bytes());
+    comp.extend_from_slice(&(!len_u16).to_le_bytes());
+    comp.extend_from_slice(xml);
+
+    let key: u8 = 2;
+    let inv_shift = (8u32.saturating_sub(u32::from(key & 7))) & 7;
+    let name = b"docProps/custom.xml";
+    let mut out = vec![0x01, 0x02, 0x03, 0x04, 0, 0, 0, key, 0, 0, 0, 0, 0];
+    out.extend_from_slice(&[0x14, 0x00, 0x06, 0x00, 0x08, 0x00]);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&crc32_ieee(xml).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(comp.len()).expect("len").to_le_bytes());
+    out.extend_from_slice(&u32::try_from(xml.len()).expect("len").to_le_bytes());
+    out.extend_from_slice(&u32::try_from(name.len()).expect("len").to_le_bytes());
+    for &b in name {
+        out.push(b.rotate_left(inv_shift));
+    }
+    out.extend_from_slice(&comp);
+    out
 }

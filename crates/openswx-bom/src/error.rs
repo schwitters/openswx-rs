@@ -26,6 +26,10 @@ pub enum BomError {
     #[error("SolidWorks document error: {0}")]
     Openswx(#[from] openswx::Error),
 
+    /// Failed to resolve or open a referenced SolidWorks document.
+    #[error("document resolution error: {0}")]
+    Resolve(#[from] crate::resolver::ResolveError),
+
     /// The entry document cannot be resolved to a valid root model.
     #[error("invalid BOM entry document: {reason}")]
     InvalidEntry {

@@ -21,4 +21,6 @@ pub use config::{
 };
 pub use error::{BomError, Result};
 pub use model::{BomDiagnostic, BomNode, BomResult, DiagnosticSeverity, format_bom_tree};
-pub use resolver::{DocumentResolver, FileSystemResolver, InMemoryResolver};
+pub use resolver::{
+    DocumentResolver, FileSystemResolver, InMemoryResolver, ResolveError, ResolvedDocument,
+};

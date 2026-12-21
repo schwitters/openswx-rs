@@ -33,7 +33,7 @@ A pure-Rust, cross-platform replacement for the **SolidWorks DocumentManager** (
 
 ## Building
 
-Requires **Rust 1.85+** (Edition 2024).
+Requires **Rust 1.88+** (Edition 2024).
 
 ```bash
 # Build all workspace crates and the `openswx` CLI

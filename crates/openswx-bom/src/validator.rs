@@ -34,7 +34,7 @@ pub(crate) fn check_drawing_view_consistency(
                 continue;
             }
             match resolver.resolve(&view.referenced_document, drawing_path.parent()) {
-                None => diags.push(BomDiagnostic {
+                Ok(None) => diags.push(BomDiagnostic {
                     severity: DiagnosticSeverity::Error,
                     code: "broken_view_reference".to_owned(),
                     message: format!(
@@ -42,9 +42,15 @@ pub(crate) fn check_drawing_view_consistency(
                         sheet.name, view.name, view.referenced_document
                     ),
                 }),
-                Some((_, model)) => {
+                Err(err) => diags.push(BomDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: "broken_view_reference".to_owned(),
+                    message: format!("sheet '{}' view '{}': {err}", sheet.name, view.name),
+                }),
+                Ok(Some(resolved)) => {
                     if !view.referenced_configuration.is_empty()
-                        && !model
+                        && !resolved
+                            .document
                             .configurations
                             .iter()
                             .any(|c| c.name.eq_ignore_ascii_case(&view.referenced_configuration))

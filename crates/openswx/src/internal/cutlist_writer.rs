@@ -8,7 +8,7 @@
 use roxmltree::{Document as XmlDocument, Node};
 
 use crate::error::{Error, Result};
-use crate::internal::property_writer::{PropertyValue, push_xml_escaped};
+use crate::internal::property_writer::{PropertyValue, push_xml_escaped, validate_xml_text};
 
 /// Inserts or updates custom property `prop_name` on cut-list feature `item_name`
 /// inside `docProps/Config-N-Cutlist-Properties.xml`.
@@ -23,6 +23,9 @@ pub(crate) fn upsert_cutlist_property_xml(
             reason: "cut-list item name and property name must not be empty".to_owned(),
         });
     }
+    validate_xml_text("cut-list property name", prop_name)?;
+    let (type_label, raw_value) = encode_cutlist_value(value);
+    validate_xml_text("cut-list property value", &raw_value)?;
     let text = std::str::from_utf8(xml_bytes).map_err(|_| Error::InvalidFormat {
         reason: "cut-list XML is not valid UTF-8".to_owned(),
     })?;
@@ -38,8 +41,6 @@ pub(crate) fn upsert_cutlist_property_xml(
     let feature = find_feature(&doc, item_name).ok_or_else(|| Error::NotFound {
         reason: format!("cut-list item '{item_name}' not found"),
     })?;
-
-    let (type_label, raw_value) = encode_cutlist_value(value);
 
     if let Some(existing) = find_custom_property(feature, prop_name) {
         let range = existing.range();
