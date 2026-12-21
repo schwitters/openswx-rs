@@ -2,6 +2,7 @@
 
 pub(crate) mod byte_reader;
 pub(crate) mod cmgrhdr_reader;
+pub(crate) mod cutlist_writer;
 pub(crate) mod decompressor;
 pub(crate) mod metadata_reader;
 pub(crate) mod modern_parser;

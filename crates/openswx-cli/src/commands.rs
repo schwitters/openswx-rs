@@ -162,6 +162,80 @@ pub(crate) fn run_refs_replace(
     ))
 }
 
+/// Lists weldment cut-list items for `config_index`.
+pub(crate) fn run_cutlist_list(
+    file: &Path,
+    config_index: i32,
+    json: bool,
+) -> Result<String, String> {
+    let swx = SwxDocument::open(file).map_err(|e| e.to_string())?;
+    let cfg = swx
+        .doc()
+        .configurations
+        .iter()
+        .find(|c| c.index == config_index)
+        .ok_or_else(|| format!("configuration index {config_index} not found"))?;
+    if json {
+        return serde_json::to_string_pretty(&cfg.cut_list).map_err(|e| e.to_string());
+    }
+    let mut lines = Vec::new();
+    for item in &cfg.cut_list {
+        lines.push(format!("{} (qty={})", item.name, item.quantity));
+        for (k, v) in &item.properties {
+            lines.push(format!("  {k} = {v}"));
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Sets or adds a custom property on a weldment cut-list item.
+pub(crate) fn run_cutlist_set(
+    file: &Path,
+    config_index: i32,
+    item_name: &str,
+    prop_name: &str,
+    raw_value: &str,
+    prop_type: PropertyTypeArg,
+    output: Option<&Path>,
+) -> Result<String, String> {
+    let value = parse_property_value(raw_value, prop_type)?;
+    let mut editor = SwxEditor::open(file).map_err(|e| e.to_string())?;
+    editor
+        .set_cutlist_property(config_index, item_name, prop_name, value)
+        .map_err(|e| e.to_string())?;
+    let target = output.unwrap_or(file);
+    editor.save(target).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "Updated cut-list property '{prop_name}' on '{item_name}' in {}",
+        target.display()
+    ))
+}
+
+/// Removes a custom property from a weldment cut-list item.
+pub(crate) fn run_cutlist_remove(
+    file: &Path,
+    config_index: i32,
+    item_name: &str,
+    prop_name: &str,
+    output: Option<&Path>,
+) -> Result<String, String> {
+    let mut editor = SwxEditor::open(file).map_err(|e| e.to_string())?;
+    let removed = editor
+        .remove_cutlist_property(config_index, item_name, prop_name)
+        .map_err(|e| e.to_string())?;
+    if !removed {
+        return Err(format!(
+            "cut-list property '{prop_name}' not found on '{item_name}'"
+        ));
+    }
+    let target = output.unwrap_or(file);
+    editor.save(target).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "Removed cut-list property '{prop_name}' from '{item_name}' in {}",
+        target.display()
+    ))
+}
+
 fn select_properties(
     doc: &Document,
     config_index: Option<i32>,

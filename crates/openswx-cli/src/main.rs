@@ -10,8 +10,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::commands::{
-    PropertyTypeArg, run_dump, run_props_list, run_props_remove, run_props_set, run_refs_list,
-    run_refs_replace,
+    PropertyTypeArg, run_cutlist_list, run_cutlist_remove, run_cutlist_set, run_dump,
+    run_props_list, run_props_remove, run_props_set, run_refs_list, run_refs_replace,
 };
 
 #[derive(Debug, Parser)]
@@ -44,6 +44,11 @@ enum Command {
     Refs {
         #[command(subcommand)]
         action: RefsAction,
+    },
+    /// Read or modify weldment cut-list item properties.
+    Cutlist {
+        #[command(subcommand)]
+        action: CutlistAction,
     },
 }
 
@@ -120,6 +125,56 @@ enum RefsAction {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum CutlistAction {
+    /// List weldment cut-list items and their properties.
+    List {
+        /// Path to the SolidWorks part file.
+        file: PathBuf,
+        /// Configuration index (0-based, defaults to 0).
+        #[arg(long, default_value_t = 0)]
+        config: i32,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set or add a custom property on a weldment cut-list item.
+    Set {
+        /// Path to the SolidWorks part file.
+        file: PathBuf,
+        /// Exact cut-list feature name (as shown by `openswx cutlist list`).
+        item: String,
+        /// Property name.
+        name: String,
+        /// Property value.
+        value: String,
+        /// Configuration index (0-based, defaults to 0).
+        #[arg(long, default_value_t = 0)]
+        config: i32,
+        /// Property value type.
+        #[arg(long = "type", value_enum, default_value_t = CliPropType::Text)]
+        prop_type: CliPropType,
+        /// Output file path. Defaults to overwriting the input file in place.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Remove a custom property from a weldment cut-list item.
+    Remove {
+        /// Path to the SolidWorks part file.
+        file: PathBuf,
+        /// Exact cut-list feature name.
+        item: String,
+        /// Property name to remove.
+        name: String,
+        /// Configuration index (0-based, defaults to 0).
+        #[arg(long, default_value_t = 0)]
+        config: i32,
+        /// Output file path. Defaults to overwriting the input file in place.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliPropType {
     Text,
@@ -178,6 +233,37 @@ fn dispatch(cli: Cli) -> Result<String, String> {
                 json,
             } => run_refs_replace(&file, &old_path, &new_path, output.as_deref(), json),
         },
+        Command::Cutlist { action } => dispatch_cutlist(action),
+    }
+}
+
+fn dispatch_cutlist(action: CutlistAction) -> Result<String, String> {
+    match action {
+        CutlistAction::List { file, config, json } => run_cutlist_list(&file, config, json),
+        CutlistAction::Set {
+            file,
+            item,
+            name,
+            value,
+            config,
+            prop_type,
+            output,
+        } => run_cutlist_set(
+            &file,
+            config,
+            &item,
+            &name,
+            &value,
+            prop_type.into(),
+            output.as_deref(),
+        ),
+        CutlistAction::Remove {
+            file,
+            item,
+            name,
+            config,
+            output,
+        } => run_cutlist_remove(&file, config, &item, &name, output.as_deref()),
     }
 }
 

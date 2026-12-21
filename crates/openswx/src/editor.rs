@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use crate::error::{Error, Result};
+use crate::internal::cutlist_writer::{remove_cutlist_property_xml, upsert_cutlist_property_xml};
 use crate::internal::modern_writer::ModernEnvelope;
 use crate::internal::property_writer::{remove_property_xml, upsert_property_xml};
 use crate::internal::reference_writer::{
@@ -120,6 +121,70 @@ impl SwxEditor {
             return Ok(false);
         };
         let Some(updated) = remove_property_xml(existing, true, name) else {
+            return Ok(false);
+        };
+        self.envelope.set_stream(&stream_name, updated)?;
+        Ok(true)
+    }
+
+    /// Sets or adds custom property `prop_name` on weldment cut-list item `item_name`
+    /// in `docProps/Config-<config_index>-Cutlist-Properties.xml`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] if `config_index < 0` or a name is empty,
+    /// [`Error::NotFound`] if the cut-list stream or item does not exist, or
+    /// [`Error::InvalidFormat`] if the existing cut-list XML is malformed.
+    pub fn set_cutlist_property(
+        &mut self,
+        config_index: i32,
+        item_name: &str,
+        prop_name: &str,
+        value: impl Into<PropertyValue>,
+    ) -> Result<()> {
+        if config_index < 0 {
+            return Err(Error::InvalidArgument {
+                reason: format!("configuration index must be non-negative, got {config_index}"),
+            });
+        }
+        let stream_name = format!("docProps/Config-{config_index}-Cutlist-Properties.xml");
+        let existing = self
+            .envelope
+            .stream(&stream_name)
+            .ok_or_else(|| Error::NotFound {
+                reason: format!("cut-list stream '{stream_name}' not found"),
+            })?;
+        let updated = upsert_cutlist_property_xml(existing, item_name, prop_name, &value.into())?;
+        self.envelope.set_stream(&stream_name, updated)
+    }
+
+    /// Removes custom property `prop_name` from weldment cut-list item `item_name`
+    /// in `docProps/Config-<config_index>-Cutlist-Properties.xml`.
+    ///
+    /// Returns `Ok(true)` if the property existed and was removed, or `Ok(false)` if absent.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] if `config_index < 0` or a name is empty,
+    /// [`Error::NotFound`] if the cut-list stream or item does not exist, or
+    /// [`Error::InvalidFormat`] if the existing cut-list XML is malformed.
+    pub fn remove_cutlist_property(
+        &mut self,
+        config_index: i32,
+        item_name: &str,
+        prop_name: &str,
+    ) -> Result<bool> {
+        if config_index < 0 {
+            return Err(Error::InvalidArgument {
+                reason: format!("configuration index must be non-negative, got {config_index}"),
+            });
+        }
+        let stream_name = format!("docProps/Config-{config_index}-Cutlist-Properties.xml");
+        let existing = self
+            .envelope
+            .stream(&stream_name)
+            .ok_or_else(|| Error::NotFound {
+                reason: format!("cut-list stream '{stream_name}' not found"),
+            })?;
+        let Some(updated) = remove_cutlist_property_xml(existing, item_name, prop_name)? else {
             return Ok(false);
         };
         self.envelope.set_stream(&stream_name, updated)?;
