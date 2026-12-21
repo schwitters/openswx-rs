@@ -1,5 +1,10 @@
 //! Writer/patcher for SolidWorks OOXML custom-property streams
 //! (`docProps/custom.xml` and `docProps/Config-N-Properties.xml`).
+//!
+//! Emits the exact SolidWorks `<Properties>` / `<ConfigProperties>` schema
+//! expected by `swdocumentmgr.dll`, including the `DocumentSummaryInformation`
+//! section, `pid="1"` UTF-8 codepage (`65001`), and `<propertyNameDictionaryElement>`
+//! entries for every user-defined property.
 
 use std::collections::BTreeMap;
 
@@ -7,22 +12,24 @@ use roxmltree::{Document as XmlDocument, Node};
 
 use crate::error::{Error, Result};
 
+const DOC_SUMMARY_FMTID: &str = "{D5CDD502-2E9C-101B-9397-08002B2CF9AE}";
 const USER_DEFINED_FMTID: &str = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}";
 const VT_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes";
 const CUSTOM_PROPS_NS: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
 const CONFIG_PROPS_NS: &str = "http://www.solidworks.com/config-properties";
+const EXPRESSION_PID_FLAG: u32 = 0x0100_0000;
 
 /// Typed value for a SolidWorks custom property.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PropertyValue {
-    /// Text string (`vt:lpwstr`).
+    /// Text string (`vt:lpstr`).
     Text(String),
-    /// Signed 64-bit integer (`vt:i4` if in `i32` range, otherwise `vt:lpwstr`).
+    /// Signed 64-bit integer (`vt:i4` if in `i32` range, otherwise `vt:lpstr`).
     Integer(i64),
     /// 64-bit floating-point number (`vt:r8`).
     Float(f64),
-    /// Boolean flag (`vt:bool`).
+    /// Boolean flag (`vt:bool` with `"Yes"` / `"No"`).
     Bool(bool),
     /// ISO-8601 date/time string (`vt:filetime`).
     Date(String),
@@ -70,6 +77,7 @@ struct StoredProperty {
     name: String,
     vt_tag: String,
     raw_value: String,
+    expression: Option<String>,
 }
 
 /// Inserts or updates `name` in a SolidWorks custom/configuration property XML stream.
@@ -90,6 +98,7 @@ pub(crate) fn upsert_property_xml(
     if let Some(existing) = props.iter_mut().find(|p| p.name == name) {
         existing.vt_tag = vt_tag;
         existing.raw_value = raw_value;
+        existing.expression = None;
     } else {
         let next_pid = props
             .iter()
@@ -101,6 +110,7 @@ pub(crate) fn upsert_property_xml(
             name: name.to_owned(),
             vt_tag,
             raw_value,
+            expression: None,
         });
     }
 
@@ -127,19 +137,16 @@ pub(crate) fn remove_property_xml(
 
 fn encode_property_value(value: &PropertyValue) -> (String, String) {
     match value {
-        PropertyValue::Text(s) => ("lpwstr".to_owned(), s.clone()),
+        PropertyValue::Text(s) => ("lpstr".to_owned(), s.clone()),
         PropertyValue::Integer(v) => {
             if i32::try_from(*v).is_ok() {
                 ("i4".to_owned(), v.to_string())
             } else {
-                ("lpwstr".to_owned(), v.to_string())
+                ("lpstr".to_owned(), v.to_string())
             }
         }
         PropertyValue::Float(v) => ("r8".to_owned(), v.to_string()),
-        PropertyValue::Bool(b) => (
-            "bool".to_owned(),
-            if *b { "true" } else { "false" }.to_owned(),
-        ),
+        PropertyValue::Bool(b) => ("bool".to_owned(), if *b { "Yes" } else { "No" }.to_owned()),
         PropertyValue::Date(s) => ("filetime".to_owned(), s.clone()),
     }
 }
@@ -153,6 +160,7 @@ fn read_stored_properties(xml_bytes: &[u8]) -> Vec<StoredProperty> {
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut expressions: BTreeMap<u32, String> = BTreeMap::new();
     let mut seen_names = BTreeMap::new();
     let mut fallback_pid = 2u32;
 
@@ -168,30 +176,47 @@ fn read_stored_properties(xml_bytes: &[u8]) -> Vec<StoredProperty> {
             .children()
             .filter(|n| n.is_element() && n.tag_name().name() == "property")
         {
-            if let Some(sp) = parse_one_property(prop, &mut fallback_pid)
-                && seen_names.insert(sp.name.clone(), ()).is_none()
-            {
-                out.push(sp);
-            }
+            collect_property_node(
+                prop,
+                &mut fallback_pid,
+                &mut seen_names,
+                &mut expressions,
+                &mut out,
+            );
+        }
+    }
+    for prop in &mut out {
+        if let Some(expr) = expressions.remove(&prop.pid) {
+            prop.expression = Some(expr);
         }
     }
     out
 }
 
-fn parse_one_property(prop: Node<'_, '_>, fallback_pid: &mut u32) -> Option<StoredProperty> {
-    let name = prop.attribute("name")?;
+fn collect_property_node(
+    prop: Node<'_, '_>,
+    fallback_pid: &mut u32,
+    seen_names: &mut BTreeMap<String, ()>,
+    expressions: &mut BTreeMap<u32, String>,
+    out: &mut Vec<StoredProperty>,
+) {
+    let name = prop.attribute("name").unwrap_or_default();
+    let raw_pid = prop.attribute("pid").and_then(|s| s.parse::<u32>().ok());
     if name.is_empty() {
-        return None;
+        if let Some(pid) = raw_pid
+            && pid >= EXPRESSION_PID_FLAG
+            && let Some(val) = first_child_text(prop)
+        {
+            expressions.insert(pid.saturating_sub(EXPRESSION_PID_FLAG), val);
+        }
+        return;
     }
-    let pid = prop
-        .attribute("pid")
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or_else(|| {
-            let cur = *fallback_pid;
-            *fallback_pid = cur.saturating_add(1);
-            cur
-        });
-    if pid >= *fallback_pid {
+    let pid = raw_pid.unwrap_or_else(|| {
+        let cur = *fallback_pid;
+        *fallback_pid = cur.saturating_add(1);
+        cur
+    });
+    if pid < EXPRESSION_PID_FLAG && pid >= *fallback_pid {
         *fallback_pid = pid.saturating_add(1);
     }
     let child = prop.children().find(Node::is_element);
@@ -200,48 +225,90 @@ fn parse_one_property(prop: Node<'_, '_>, fallback_pid: &mut u32) -> Option<Stor
             c.tag_name().name().to_owned(),
             c.text().map_or_else(String::new, str::to_owned),
         ),
-        None => ("lpwstr".to_owned(), String::new()),
+        None => ("lpstr".to_owned(), String::new()),
     };
-    Some(StoredProperty {
-        pid,
-        name: name.to_owned(),
-        vt_tag,
-        raw_value,
-    })
+    if seen_names.insert(name.to_owned(), ()).is_none() {
+        out.push(StoredProperty {
+            pid,
+            name: name.to_owned(),
+            vt_tag,
+            raw_value,
+            expression: None,
+        });
+    }
+}
+
+fn first_child_text(node: Node<'_, '_>) -> Option<String> {
+    node.children()
+        .find(Node::is_element)
+        .and_then(|c| c.text())
+        .map(str::to_owned)
 }
 
 fn render_property_xml(props: &[StoredProperty], is_config_stream: bool) -> Vec<u8> {
-    let root_ns = if is_config_stream {
-        CONFIG_PROPS_NS
+    let (root_tag, root_ns) = if is_config_stream {
+        ("ConfigProperties", CONFIG_PROPS_NS)
     } else {
-        CUSTOM_PROPS_NS
+        ("Properties", CUSTOM_PROPS_NS)
     };
-    let mut xml = String::with_capacity(256usize.saturating_add(props.len().saturating_mul(96)));
-    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
-    xml.push_str("<properties xmlns=\"");
+    let mut xml = String::with_capacity(512usize.saturating_add(props.len().saturating_mul(160)));
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n");
+    xml.push('<');
+    xml.push_str(root_tag);
+    xml.push_str(" xmlns=\"");
     xml.push_str(root_ns);
     xml.push_str("\" xmlns:vt=\"");
     xml.push_str(VT_NS);
-    xml.push_str("\">\n");
-    xml.push_str("  <propertySection name=\"UserDefinedProperties\">\n");
+    xml.push_str("\">");
+    xml.push_str("<propertySection xmlns=\"\" name=\"DocumentSummaryInformation\" fmtid=\"");
+    xml.push_str(DOC_SUMMARY_FMTID);
+    xml.push_str("\"><property name=\"\" pid=\"1\"><vt:i2>65001</vt:i2></property>");
+    xml.push_str(
+        "<propertyNameDictionaryElement name=\"\" pid=\"0\"></propertyNameDictionaryElement>",
+    );
+    xml.push_str("</propertySection>");
+    xml.push_str("<propertySection xmlns=\"\" name=\"UserDefinedProperties\" fmtid=\"");
+    xml.push_str(USER_DEFINED_FMTID);
+    xml.push_str("\"><property name=\"\" pid=\"1\"><vt:i2>65001</vt:i2></property>");
     for prop in props {
-        xml.push_str("    <property fmtid=\"");
-        xml.push_str(USER_DEFINED_FMTID);
+        render_one_property(&mut xml, prop);
+    }
+    xml.push_str(
+        "<propertyNameDictionaryElement name=\"\" pid=\"0\"></propertyNameDictionaryElement>",
+    );
+    for prop in props {
+        xml.push_str("<propertyNameDictionaryElement name=\"");
+        push_xml_escaped(&mut xml, &prop.name);
         xml.push_str("\" pid=\"");
         xml.push_str(&prop.pid.to_string());
-        xml.push_str("\" name=\"");
-        push_xml_escaped(&mut xml, &prop.name);
-        xml.push_str("\"><vt:");
-        xml.push_str(&prop.vt_tag);
-        xml.push('>');
-        push_xml_escaped(&mut xml, &prop.raw_value);
-        xml.push_str("</vt:");
-        xml.push_str(&prop.vt_tag);
-        xml.push_str("></property>\n");
+        xml.push_str("\"></propertyNameDictionaryElement>");
     }
-    xml.push_str("  </propertySection>\n");
-    xml.push_str("</properties>\n");
+    xml.push_str("</propertySection></");
+    xml.push_str(root_tag);
+    xml.push_str(">\r\n");
     xml.into_bytes()
+}
+
+fn render_one_property(xml: &mut String, prop: &StoredProperty) {
+    xml.push_str("<property name=\"");
+    push_xml_escaped(xml, &prop.name);
+    xml.push_str("\" pid=\"");
+    xml.push_str(&prop.pid.to_string());
+    xml.push_str("\"><vt:");
+    xml.push_str(&prop.vt_tag);
+    xml.push('>');
+    push_xml_escaped(xml, &prop.raw_value);
+    xml.push_str("</vt:");
+    xml.push_str(&prop.vt_tag);
+    xml.push_str("></property>");
+    if let Some(expr) = &prop.expression {
+        let expr_pid = prop.pid.saturating_add(EXPRESSION_PID_FLAG);
+        xml.push_str("<property name=\"\" pid=\"");
+        xml.push_str(&expr_pid.to_string());
+        xml.push_str("\"><vt:lpstr>");
+        push_xml_escaped(xml, expr);
+        xml.push_str("</vt:lpstr></property>");
+    }
 }
 
 pub(crate) fn push_xml_escaped(out: &mut String, input: &str) {

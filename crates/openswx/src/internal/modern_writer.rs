@@ -9,7 +9,7 @@ use flate2::Crc;
 
 use crate::container::ContainerInspection;
 use crate::error::{Error, Result};
-use crate::internal::byte_reader::read_u32_le_at;
+use crate::internal::byte_reader::{read_u16_le_at, read_u32_le_at};
 use crate::internal::decompressor::deflate_raw;
 use crate::internal::modern_parser::{is_modern_swx, parse_modern_format};
 use crate::internal::rol_codec::{is_valid_stream_name, rol_encode};
@@ -86,15 +86,27 @@ impl ModernEnvelope {
             });
         }
 
-        let default_local_sig = extract_local_sig(data, &inspection).unwrap_or(DEFAULT_LOCAL_SIG);
-        let default_central_sig =
-            extract_central_sig(data, &inspection).unwrap_or(DEFAULT_CENTRAL_SIG);
-        let eocd_sig = extract_eocd_sig(data).unwrap_or(DEFAULT_EOCD_SIG);
+        let proved = prove_source_envelope(data);
+        let default_local_sig = proved
+            .as_ref()
+            .map(|p| p.local_sig)
+            .or_else(|| extract_local_sig(data, &inspection))
+            .unwrap_or(DEFAULT_LOCAL_SIG);
+        let default_central_sig = proved
+            .as_ref()
+            .map(|p| p.central_sig)
+            .or_else(|| extract_central_sig(data, &inspection))
+            .unwrap_or(DEFAULT_CENTRAL_SIG);
+        let eocd_sig = proved
+            .as_ref()
+            .map(|p| p.eocd_sig)
+            .unwrap_or(DEFAULT_EOCD_SIG);
 
         let entries = build_entries(
             data,
             &inspection,
             &mut streams,
+            proved.as_ref(),
             default_local_sig,
             default_central_sig,
         );
@@ -256,10 +268,110 @@ fn write_eocd(
     output.extend_from_slice(&0u16.to_le_bytes());
 }
 
+struct ProvedCentralEntry {
+    local_marker_offset: usize,
+    central_sig: [u8; 6],
+    descriptor_attrs: [u8; 10],
+}
+
+struct ProvedEnvelope {
+    eocd_sig: [u8; 4],
+    local_sig: [u8; 4],
+    central_sig: [u8; 6],
+    entries: Vec<ProvedCentralEntry>,
+}
+
+fn prove_source_envelope(data: &[u8]) -> Option<ProvedEnvelope> {
+    let max_root = data.len().checked_sub(EOCD_LEN)?;
+    for root in (OUTER_HEADER_LEN..=max_root).rev() {
+        if let Some(proved) = try_eocd_at(data, root) {
+            return Some(proved);
+        }
+    }
+    None
+}
+
+fn try_eocd_at(data: &[u8], root: usize) -> Option<ProvedEnvelope> {
+    if read_u32_le_at(data, root.checked_add(4)?)? != 0 {
+        return None;
+    }
+    let count = read_u16_le_at(data, root.checked_add(8)?)?;
+    if count == 0 || read_u16_le_at(data, root.checked_add(10)?)? != count {
+        return None;
+    }
+    if read_u16_le_at(data, root.checked_add(20)?)? != 0 {
+        return None;
+    }
+    let cd_size = usize::try_from(read_u32_le_at(data, root.checked_add(12)?)?).ok()?;
+    let cd_rel = usize::try_from(read_u32_le_at(data, root.checked_add(16)?)?).ok()?;
+    let cd_start = OUTER_HEADER_LEN.checked_add(cd_rel)?;
+    if cd_start.checked_add(cd_size)? != root {
+        return None;
+    }
+
+    let entries = walk_central_directory(data, cd_start, root, usize::from(count))?;
+    let eocd_sig: [u8; 4] = data.get(root..root.checked_add(4)?)?.try_into().ok()?;
+    let first = entries.first()?;
+    let central_sig = first.central_sig;
+    let local_sig_start = first.local_marker_offset.checked_sub(4)?;
+    let local_sig: [u8; 4] = data
+        .get(local_sig_start..local_sig_start.checked_add(4)?)?
+        .try_into()
+        .ok()?;
+    Some(ProvedEnvelope {
+        eocd_sig,
+        local_sig,
+        central_sig,
+        entries,
+    })
+}
+
+fn walk_central_directory(
+    data: &[u8],
+    cd_start: usize,
+    cd_end: usize,
+    count: usize,
+) -> Option<Vec<ProvedCentralEntry>> {
+    const CENTRAL_FIXED_LEN: usize = 46;
+    let mut entries = Vec::with_capacity(count);
+    let mut pos = cd_start;
+    for _ in 0..count {
+        let fixed_end = pos.checked_add(CENTRAL_FIXED_LEN)?;
+        if fixed_end > cd_end {
+            return None;
+        }
+        if data.get(pos.checked_add(6)?..pos.checked_add(12)?) != Some(MARKER_PREFIX.as_slice()) {
+            return None;
+        }
+        let name_len = usize::from(read_u16_le_at(data, pos.checked_add(28)?)?);
+        let extra_len = usize::from(read_u16_le_at(data, pos.checked_add(30)?)?);
+        let comment_len = usize::from(read_u16_le_at(data, pos.checked_add(32)?)?);
+        let local_rel = usize::try_from(read_u32_le_at(data, pos.checked_add(42)?)?).ok()?;
+        let local_marker_offset = OUTER_HEADER_LEN.checked_add(local_rel)?.checked_add(4)?;
+        let central_sig: [u8; 6] = data.get(pos..pos.checked_add(6)?)?.try_into().ok()?;
+        let descriptor_attrs: [u8; 10] = data
+            .get(pos.checked_add(32)?..pos.checked_add(42)?)?
+            .try_into()
+            .ok()?;
+
+        entries.push(ProvedCentralEntry {
+            local_marker_offset,
+            central_sig,
+            descriptor_attrs,
+        });
+        pos = fixed_end
+            .checked_add(name_len)?
+            .checked_add(extra_len)?
+            .checked_add(comment_len)?;
+    }
+    (pos <= cd_end).then_some(entries)
+}
+
 fn build_entries(
     data: &[u8],
     inspection: &ContainerInspection,
     streams: &mut StreamMap,
+    proved: Option<&ProvedEnvelope>,
     default_local_sig: [u8; 4],
     default_central_sig: [u8; 6],
 ) -> Vec<EnvelopeEntry> {
@@ -268,39 +380,20 @@ fn build_entries(
         let Some(payload) = streams.remove(&info.name) else {
             continue;
         };
-        let local_sig = usize::try_from(info.marker_offset)
-            .ok()
+        let marker_usize = usize::try_from(info.marker_offset).ok();
+        let local_sig = marker_usize
             .and_then(|off| off.checked_sub(4))
             .and_then(|start| data.get(start..start.checked_add(4)?))
             .and_then(|s| s.try_into().ok())
             .unwrap_or(default_local_sig);
 
-        let dir_match = inspection
-            .directory_entries
-            .iter()
-            .find(|d| d.name == info.name && d.type_id == info.type_id)
-            .or_else(|| {
-                inspection
-                    .directory_entries
-                    .iter()
-                    .find(|d| d.name == info.name)
-            });
+        let proved_match = proved.and_then(|env| {
+            let m = marker_usize?;
+            env.entries.iter().find(|e| e.local_marker_offset == m)
+        });
 
-        let (central_sig, descriptor_attrs) = match dir_match {
-            Some(dir) => {
-                let csig = usize::try_from(dir.marker_offset)
-                    .ok()
-                    .and_then(|off| off.checked_sub(6))
-                    .and_then(|start| data.get(start..start.checked_add(6)?))
-                    .and_then(|s| s.try_into().ok())
-                    .unwrap_or(default_central_sig);
-                let attrs: [u8; 10] = dir
-                    .descriptor
-                    .get(..10)
-                    .and_then(|s| s.try_into().ok())
-                    .unwrap_or([0u8; 10]);
-                (csig, attrs)
-            }
+        let (central_sig, descriptor_attrs) = match proved_match {
+            Some(entry) => (entry.central_sig, entry.descriptor_attrs),
             None => (default_central_sig, [0u8; 10]),
         };
 
@@ -326,15 +419,6 @@ fn extract_central_sig(data: &[u8], inspection: &ContainerInspection) -> Option<
     let first = inspection.directory_entries.first()?;
     let off = usize::try_from(first.marker_offset).ok()?.checked_sub(6)?;
     data.get(off..off.checked_add(6)?)?.try_into().ok()
-}
-
-fn extract_eocd_sig(data: &[u8]) -> Option<[u8; 4]> {
-    let eocd_start = data.len().checked_sub(EOCD_LEN)?;
-    let comment_len = read_u32_le_at(data, eocd_start.checked_add(16)?);
-    let _ = comment_len?;
-    data.get(eocd_start..eocd_start.checked_add(4)?)?
-        .try_into()
-        .ok()
 }
 
 fn crc32_of(data: &[u8]) -> u32 {

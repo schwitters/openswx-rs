@@ -146,7 +146,7 @@ fn custom_properties_crud_global_and_per_configuration() {
     );
     assert_eq!(
         doc.global_properties().get("Approved").map(String::as_str),
-        Some("true")
+        Some("Yes")
     );
     assert_eq!(doc.configurations().len(), 2);
     assert_eq!(doc.configurations()[0].name, "Default");
