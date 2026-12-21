@@ -13,7 +13,8 @@ use crate::internal::cutlist_writer::{remove_cutlist_property_xml, upsert_cutlis
 use crate::internal::modern_writer::ModernEnvelope;
 use crate::internal::property_writer::{remove_property_xml, upsert_property_xml};
 use crate::internal::reference_writer::{
-    replace_compinstancetree_path, replace_keywords_path, replace_utf16_binary_path,
+    replace_compinstancetree_path, replace_header2_path, replace_keywords_path,
+    upsert_replace_ref_stream,
 };
 use crate::internal::third_party::{
     THIRD_PARTY_PREFIX, THIRD_PARTY_STORE_STREAM, decode_storage_store_blob,
@@ -230,19 +231,29 @@ impl SwxEditor {
                 report.keywords_hits = hits;
             }
         }
-        if let Some(bytes) = self.envelope.stream("SwDocMgrTempStorage/ReplaceRef") {
-            let (patched, hits) = replace_utf16_binary_path(bytes, old_path, new_path);
-            if hits > 0 {
-                self.envelope
-                    .set_stream("SwDocMgrTempStorage/ReplaceRef", patched)?;
-                report.replace_ref_hits = hits;
-            }
-        }
         if let Some(bytes) = self.envelope.stream("Header2") {
-            let (patched, hits) = replace_utf16_binary_path(bytes, old_path, new_path);
+            let (patched, hits) = replace_header2_path(bytes, old_path, new_path);
             if hits > 0 {
                 self.envelope.set_stream("Header2", patched)?;
                 report.header2_hits = hits;
+            }
+        }
+        let existing_rr = self.envelope.stream("SwDocMgrTempStorage/ReplaceRef");
+        if existing_rr.is_some()
+            || report.compinstancetree_hits > 0
+            || report.keywords_hits > 0
+            || report.header2_hits > 0
+        {
+            let (patched, hits) = upsert_replace_ref_stream(existing_rr, old_path, new_path);
+            if hits > 0 {
+                if patched.len() == 4 && patched == [0, 0, 0, 0] {
+                    self.envelope
+                        .remove_stream("SwDocMgrTempStorage/ReplaceRef");
+                } else {
+                    self.envelope
+                        .set_stream("SwDocMgrTempStorage/ReplaceRef", patched)?;
+                }
+                report.replace_ref_hits = hits;
             }
         }
 
@@ -464,7 +475,8 @@ mod tests {
             .replace_external_reference(r"C:\Parts\Bolt.SLDPRT", r"D:\Vault\Bolt_RevB.SLDPRT")
             .unwrap();
         assert_eq!(report.compinstancetree_hits, 1);
-        assert_eq!(report.total(), 1);
+        assert_eq!(report.replace_ref_hits, 1);
+        assert_eq!(report.total(), 2);
 
         let saved = editor.to_bytes().unwrap();
         let doc = SwxDocument::from_bytes(&saved, DocumentType::Assembly).unwrap();

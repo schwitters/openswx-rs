@@ -133,6 +133,94 @@ pub(crate) fn replace_keywords_path(
     (out, hits)
 }
 
+/// Replaces UTF-16LE occurrences of `old_path` (ASCII case-insensitively) in `Header2`,
+/// and also updates any immediately following MFC stem string (`<2B tag> FF FE FF <len> <stem>`)
+/// to match the SolidWorks DocumentManager `ReplaceReference` layout.
+pub(crate) fn replace_header2_path(
+    data: &[u8],
+    old_path: &str,
+    new_path: &str,
+) -> (Vec<u8>, usize) {
+    let old_units: Vec<u16> = old_path.encode_utf16().collect();
+    if old_units.is_empty() {
+        return (data.to_vec(), 0);
+    }
+    let old_byte_len = old_units.len().saturating_mul(2);
+    let new_units: Vec<u16> = new_path.encode_utf16().collect();
+    let new_bytes = encode_utf16_le(&new_units);
+    let old_stem: Vec<u16> = windows_file_stem(old_path).encode_utf16().collect();
+    let new_stem: Vec<u16> = windows_file_stem(new_path).encode_utf16().collect();
+
+    let mut out = Vec::with_capacity(data.len().saturating_add(16));
+    let mut cursor = 0usize;
+    let mut hits = 0usize;
+
+    while cursor < data.len() {
+        if matches_utf16_ci(data, cursor, &old_units) {
+            patch_preceding_length_prefix(&mut out, old_units.len(), new_units.len());
+            out.extend_from_slice(&new_bytes);
+            cursor = cursor.saturating_add(old_byte_len);
+            hits = hits.saturating_add(1);
+            if let Some(consumed) =
+                try_replace_trailing_mfc_stem(data, cursor, &old_stem, &new_stem, &mut out)
+            {
+                cursor = cursor.saturating_add(consumed);
+            }
+        } else {
+            if let Some(&b) = data.get(cursor) {
+                out.push(b);
+            }
+            cursor = cursor.saturating_add(1);
+        }
+    }
+
+    (out, hits)
+}
+
+/// Creates or updates `SwDocMgrTempStorage/ReplaceRef` in the exact binary format
+/// written by SolidWorks DocumentManager `ReplaceReference`:
+/// `u32 LE pair_count` followed by `(old_path, new_path)` MFC Unicode `CString` pairs.
+///
+/// If an existing stream does not match the structured pair table, falls back to
+/// in-place UTF-16LE binary replacement.
+pub(crate) fn upsert_replace_ref_stream(
+    existing: Option<&[u8]>,
+    old_path: &str,
+    new_path: &str,
+) -> (Vec<u8>, usize) {
+    let mut pairs = match existing {
+        None | Some([]) => Vec::new(),
+        Some(bytes) => {
+            if let Some(parsed) = parse_replace_ref_pairs(bytes) {
+                parsed
+            } else {
+                return replace_utf16_binary_path(bytes, old_path, new_path);
+            }
+        }
+    };
+
+    let mut updated = false;
+    for pair in &mut pairs {
+        if pair.1.eq_ignore_ascii_case(old_path) {
+            pair.1 = new_path.to_owned();
+            updated = true;
+        }
+    }
+    if !updated {
+        if let Some(pair) = pairs
+            .iter_mut()
+            .find(|(old, _)| old.eq_ignore_ascii_case(old_path))
+        {
+            pair.1 = new_path.to_owned();
+        } else {
+            pairs.push((old_path.to_owned(), new_path.to_owned()));
+        }
+    }
+    pairs.retain(|(old, new)| !old.eq_ignore_ascii_case(new));
+
+    (encode_replace_ref_pairs(&pairs), 1)
+}
+
 /// Replaces UTF-16LE occurrences of `old_path` (ASCII case-insensitively) in binary
 /// streams such as `SwDocMgrTempStorage/ReplaceRef` and `Header2`.
 ///
@@ -250,6 +338,121 @@ fn patch_preceding_length_prefix(out: &mut [u8], old_units: usize, new_units: us
     }
 }
 
+fn windows_file_stem(path: &str) -> &str {
+    let file_name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    match file_name.rfind('.') {
+        Some(dot) if dot > 0 => file_name.get(..dot).unwrap_or(file_name),
+        _ => file_name,
+    }
+}
+
+fn try_replace_trailing_mfc_stem(
+    data: &[u8],
+    cursor: usize,
+    old_stem: &[u16],
+    new_stem: &[u16],
+    out: &mut Vec<u8>,
+) -> Option<usize> {
+    if old_stem.is_empty() || new_stem.is_empty() {
+        return None;
+    }
+    let tag = data.get(cursor..cursor.checked_add(2)?)?;
+    let mfc_pos = cursor.checked_add(2)?;
+    let (stem_units_len, header_len) = read_mfc_cstring_len(data, mfc_pos)?;
+    if stem_units_len != old_stem.len() {
+        return None;
+    }
+    let text_pos = mfc_pos.checked_add(header_len)?;
+    if !matches_utf16_ci(data, text_pos, old_stem) {
+        return None;
+    }
+    out.extend_from_slice(tag);
+    write_mfc_cstring(out, new_stem);
+    Some(
+        2usize
+            .saturating_add(header_len)
+            .saturating_add(old_stem.len().saturating_mul(2)),
+    )
+}
+
+fn read_mfc_cstring_len(data: &[u8], pos: usize) -> Option<(usize, usize)> {
+    if data.get(pos..pos.checked_add(3)?) != Some([0xFF, 0xFE, 0xFF].as_slice()) {
+        return None;
+    }
+    let len_byte = *data.get(pos.checked_add(3)?)?;
+    if len_byte < 0xFF {
+        Some((usize::from(len_byte), 4))
+    } else {
+        let len_u16 = read_u16_le_at(data, pos.checked_add(4)?)?;
+        Some((usize::from(len_u16), 6))
+    }
+}
+
+fn read_mfc_cstring(data: &[u8], pos: usize) -> Option<(String, usize)> {
+    let (units_len, header_len) = read_mfc_cstring_len(data, pos)?;
+    let byte_len = units_len.checked_mul(2)?;
+    let text_start = pos.checked_add(header_len)?;
+    let text_end = text_start.checked_add(byte_len)?;
+    if text_end > data.len() {
+        return None;
+    }
+    let mut units = Vec::with_capacity(units_len);
+    for i in 0..units_len {
+        units.push(read_u16_le_at(
+            data,
+            text_start.saturating_add(i.saturating_mul(2)),
+        )?);
+    }
+    let s = String::from_utf16(&units).ok()?;
+    Some((s, header_len.saturating_add(byte_len)))
+}
+
+fn write_mfc_cstring(out: &mut Vec<u8>, units: &[u16]) {
+    out.extend_from_slice(&[0xFF, 0xFE, 0xFF]);
+    if let Ok(len_u8) = u8::try_from(units.len())
+        && len_u8 < 0xFF
+    {
+        out.push(len_u8);
+    } else {
+        out.push(0xFF);
+        let len_u16 = u16::try_from(units.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&len_u16.to_le_bytes());
+    }
+    for &u in units {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+}
+
+fn parse_replace_ref_pairs(data: &[u8]) -> Option<Vec<(String, String)>> {
+    let count = usize::try_from(read_u32_le_at(data, 0)?).ok()?;
+    if count > 10_000 {
+        return None;
+    }
+    let mut pos = 4usize;
+    let mut pairs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (old_s, c1) = read_mfc_cstring(data, pos)?;
+        pos = pos.checked_add(c1)?;
+        let (new_s, c2) = read_mfc_cstring(data, pos)?;
+        pos = pos.checked_add(c2)?;
+        pairs.push((old_s, new_s));
+    }
+    if pos == data.len() { Some(pairs) } else { None }
+}
+
+fn encode_replace_ref_pairs(pairs: &[(String, String)]) -> Vec<u8> {
+    let count_u32 = u32::try_from(pairs.len()).unwrap_or(u32::MAX);
+    let mut out = Vec::with_capacity(4usize.saturating_add(pairs.len().saturating_mul(128)));
+    out.extend_from_slice(&count_u32.to_le_bytes());
+    for (old_s, new_s) in pairs {
+        let old_units: Vec<u16> = old_s.encode_utf16().collect();
+        let new_units: Vec<u16> = new_s.encode_utf16().collect();
+        write_mfc_cstring(&mut out, &old_units);
+        write_mfc_cstring(&mut out, &new_units);
+    }
+    out
+}
+
 fn unescape_xml_basic(s: &str) -> String {
     s.replace("&amp;", "&")
         .replace("&lt;", "<")
@@ -300,5 +503,52 @@ mod tests {
         assert_eq!(patched_bin[3], u8::try_from(new.len()).unwrap());
         let refs = extract_utf16_cad_references(&patched_bin);
         assert_eq!(refs, vec![new.to_owned()]);
+    }
+
+    #[test]
+    fn creates_and_chains_swdm_replace_ref_stream_and_patches_header2_stem() {
+        let old = r"c:\work\ws\p1.SLDPRT";
+        let mid = r"c:\work\ws\p1x.SLDPRT";
+        let final_p = r"c:\work\ws\p1y.SLDPRT";
+
+        // 1. Create ReplaceRef from scratch (exact SWDM binary format)
+        let (rr1, h1) = upsert_replace_ref_stream(None, old, mid);
+        assert_eq!(h1, 1);
+        assert_eq!(
+            parse_replace_ref_pairs(&rr1),
+            Some(vec![(old.to_owned(), mid.to_owned())])
+        );
+
+        // 2. Chain A -> B -> C into A -> C
+        let (rr2, h2) = upsert_replace_ref_stream(Some(&rr1), mid, final_p);
+        assert_eq!(h2, 1);
+        assert_eq!(
+            parse_replace_ref_pairs(&rr2),
+            Some(vec![(old.to_owned(), final_p.to_owned())])
+        );
+
+        // 3. Revert C -> A drops the no-op pair
+        let (rr3, _) = upsert_replace_ref_stream(Some(&rr2), final_p, old);
+        assert_eq!(parse_replace_ref_pairs(&rr3), Some(Vec::new()));
+
+        // 4. Header2 patches both full UTF-16LE path and trailing MFC stem
+        let mut h2_bin = Vec::new();
+        h2_bin.extend_from_slice(b"andle_c");
+        write_mfc_cstring(&mut h2_bin, &old.encode_utf16().collect::<Vec<u16>>());
+        h2_bin.extend_from_slice(&[0x44, 0x80]);
+        write_mfc_cstring(&mut h2_bin, &"p1".encode_utf16().collect::<Vec<u16>>());
+
+        let (patched_h2, hits) = replace_header2_path(&h2_bin, old, mid);
+        assert_eq!(hits, 1);
+        assert_eq!(patched_h2.len(), h2_bin.len() + 4);
+        assert_eq!(
+            extract_utf16_cad_references(&patched_h2),
+            vec![mid.to_owned()]
+        );
+        let stem_off = 7 + 4 + mid.len() * 2 + 2;
+        assert_eq!(
+            read_mfc_cstring(&patched_h2, stem_off).map(|(s, _)| s),
+            Some("p1x".to_owned())
+        );
     }
 }
