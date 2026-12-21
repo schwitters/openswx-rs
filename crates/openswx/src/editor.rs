@@ -198,8 +198,25 @@ impl SwxEditor {
         Ok(true)
     }
 
+    fn patch_binary_ref_stream(
+        &mut self,
+        stream_name: &str,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<usize> {
+        let Some(bytes) = self.envelope.stream(stream_name) else {
+            return Ok(0);
+        };
+        let (patched, hits) = replace_header2_path(bytes, old_path, new_path);
+        if hits > 0 {
+            self.envelope.set_stream(stream_name, patched)?;
+        }
+        Ok(hits)
+    }
+
     /// Replaces external document references matching `old_path` (ASCII case-insensitively)
-    /// with `new_path` across `COMPINSTANCETREE`, `KeyWords`, `ReplaceRef`, and `Header2`.
+    /// with `new_path` across XML, header, model-header, display-list, content-manager,
+    /// and `ReplaceRef` streams.
     ///
     /// # Errors
     /// Returns [`Error::InvalidArgument`] if `old_path` or `new_path` is empty.
@@ -231,19 +248,27 @@ impl SwxEditor {
                 report.keywords_hits = hits;
             }
         }
-        if let Some(bytes) = self.envelope.stream("Header2") {
-            let (patched, hits) = replace_header2_path(bytes, old_path, new_path);
-            if hits > 0 {
-                self.envelope.set_stream("Header2", patched)?;
-                report.header2_hits = hits;
-            }
+        report.header2_hits = self.patch_binary_ref_stream("Header2", old_path, new_path)?;
+        let model_headers: Vec<String> = self
+            .envelope
+            .stream_names()
+            .into_iter()
+            .filter(|n| n.starts_with("Contents/Config-") && n.ends_with("-ModelHeader"))
+            .map(ToOwned::to_owned)
+            .collect();
+        for name in model_headers {
+            let hits = self.patch_binary_ref_stream(&name, old_path, new_path)?;
+            report.model_header_hits = report.model_header_hits.saturating_add(hits);
         }
+        report.display_lists_hits =
+            self.patch_binary_ref_stream("Contents/DisplayLists", old_path, new_path)?;
+        report.doc_content_mgr_hits = self.patch_binary_ref_stream(
+            "SwDocContentMgr/SwDocContentMgrInfo",
+            old_path,
+            new_path,
+        )?;
         let existing_rr = self.envelope.stream("SwDocMgrTempStorage/ReplaceRef");
-        if existing_rr.is_some()
-            || report.compinstancetree_hits > 0
-            || report.keywords_hits > 0
-            || report.header2_hits > 0
-        {
+        if existing_rr.is_some() || report.total() > 0 {
             let (patched, hits) = upsert_replace_ref_stream(existing_rr, old_path, new_path);
             if hits > 0 {
                 if patched.len() == 4 && patched == [0, 0, 0, 0] {

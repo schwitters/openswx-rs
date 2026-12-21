@@ -164,12 +164,15 @@ pub(crate) fn run_refs_replace(
         return serde_json::to_string_pretty(&report).map_err(|e| e.to_string());
     }
     Ok(format!(
-        "Replaced {} occurrence(s) (COMPINSTANCETREE: {}, KeyWords: {}, ReplaceRef: {}, Header2: {}) in {}",
+        "Replaced {} occurrence(s) (COMPINSTANCETREE: {}, KeyWords: {}, ReplaceRef: {}, Header2: {}, ModelHeader: {}, DisplayLists: {}, DocContentMgr: {}) in {}",
         report.total(),
         report.compinstancetree_hits,
         report.keywords_hits,
         report.replace_ref_hits,
         report.header2_hits,
+        report.model_header_hits,
+        report.display_lists_hits,
+        report.doc_content_mgr_hits,
         target.display()
     ))
 }

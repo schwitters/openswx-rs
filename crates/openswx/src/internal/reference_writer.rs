@@ -22,6 +22,12 @@ pub struct ReferenceReplacementReport {
     pub replace_ref_hits: usize,
     /// Replacements made in `Header2`.
     pub header2_hits: usize,
+    /// Replacements made in `Contents/Config-*-ModelHeader`.
+    pub model_header_hits: usize,
+    /// Replacements made in `Contents/DisplayLists`.
+    pub display_lists_hits: usize,
+    /// Replacements made in `SwDocContentMgr/SwDocContentMgrInfo`.
+    pub doc_content_mgr_hits: usize,
 }
 
 impl ReferenceReplacementReport {
@@ -32,6 +38,9 @@ impl ReferenceReplacementReport {
             .saturating_add(self.keywords_hits)
             .saturating_add(self.replace_ref_hits)
             .saturating_add(self.header2_hits)
+            .saturating_add(self.model_header_hits)
+            .saturating_add(self.display_lists_hits)
+            .saturating_add(self.doc_content_mgr_hits)
     }
 }
 
@@ -157,8 +166,12 @@ pub(crate) fn replace_header2_path(
 
     while cursor < data.len() {
         if matches_utf16_ci(data, cursor, &old_units) {
-            patch_preceding_length_prefix(&mut out, old_units.len(), new_units.len());
-            out.extend_from_slice(&new_bytes);
+            if !try_replace_preceding_mfc_stem_and_path(
+                &mut out, &old_units, &new_units, &old_stem, &new_stem,
+            ) {
+                patch_preceding_length_prefix(&mut out, old_units.len(), new_units.len());
+                out.extend_from_slice(&new_bytes);
+            }
             cursor = cursor.saturating_add(old_byte_len);
             hits = hits.saturating_add(1);
             if let Some(consumed) =
@@ -344,6 +357,59 @@ fn windows_file_stem(path: &str) -> &str {
         Some(dot) if dot > 0 => file_name.get(..dot).unwrap_or(file_name),
         _ => file_name,
     }
+}
+
+fn try_replace_preceding_mfc_stem_and_path(
+    out: &mut Vec<u8>,
+    old_path: &[u16],
+    new_path: &[u16],
+    old_stem: &[u16],
+    new_stem: &[u16],
+) -> bool {
+    if old_stem.is_empty() || new_stem.is_empty() {
+        return false;
+    }
+    // Check if `out` ends with the MFC header for `old_path` preceded immediately by
+    // an MFC CString equal to `old_stem` (as in `Contents/DisplayLists`).
+    let path_hdr_len = if old_path.len() < 0xFF {
+        4usize
+    } else {
+        6usize
+    };
+    let stem_hdr_len = if old_stem.len() < 0xFF {
+        4usize
+    } else {
+        6usize
+    };
+    let stem_byte_len = old_stem.len().saturating_mul(2);
+    let total_back = path_hdr_len
+        .saturating_add(stem_byte_len)
+        .saturating_add(stem_hdr_len);
+    let Some(stem_start) = out.len().checked_sub(total_back) else {
+        return false;
+    };
+    let path_hdr_start = out.len().saturating_sub(path_hdr_len);
+    let Some((path_len, actual_path_hdr)) = read_mfc_cstring_len(out, path_hdr_start) else {
+        return false;
+    };
+    if path_len != old_path.len() || actual_path_hdr != path_hdr_len {
+        return false;
+    }
+    let Some((stem_len, actual_stem_hdr)) = read_mfc_cstring_len(out, stem_start) else {
+        return false;
+    };
+    if stem_len != old_stem.len() || actual_stem_hdr != stem_hdr_len {
+        return false;
+    }
+    let stem_text_start = stem_start.saturating_add(stem_hdr_len);
+    if !matches_utf16_ci(out, stem_text_start, old_stem) {
+        return false;
+    }
+
+    out.truncate(stem_start);
+    write_mfc_cstring(out, new_stem);
+    write_mfc_cstring(out, new_path);
+    true
 }
 
 fn try_replace_trailing_mfc_stem(
