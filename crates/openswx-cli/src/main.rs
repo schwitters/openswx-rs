@@ -12,7 +12,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::commands::{
     PropertyTypeArg, run_bom, run_configs_list, run_cutlist_list, run_cutlist_remove,
     run_cutlist_set, run_dump, run_props_list, run_props_remove, run_props_set, run_refs_list,
-    run_refs_replace,
+    run_refs_replace, run_thirdparty_get, run_thirdparty_list, run_thirdparty_remove,
+    run_thirdparty_set,
 };
 
 #[derive(Debug, Parser)]
@@ -55,6 +56,11 @@ enum Command {
     Configs {
         #[command(subcommand)]
         action: ConfigsAction,
+    },
+    /// Read, create, update, or remove 3rd-party streams and storage stores.
+    Thirdparty {
+        #[command(subcommand)]
+        action: ThirdPartyAction,
     },
     /// Generate a Bill of Materials (BOM) tree using TOML rules.
     Bom {
@@ -216,6 +222,64 @@ enum ConfigsAction {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ThirdPartyAction {
+    /// List 3rd-party streams (ThirdPty) and storage stores (ThirdPtyStore).
+    List {
+        /// Path to the SolidWorks file (modern 2015+ or legacy OLE2).
+        file: PathBuf,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a 3rd-party stream or a substream inside a storage store.
+    Get {
+        /// Path to the SolidWorks file (modern 2015+ or legacy OLE2).
+        file: PathBuf,
+        /// Stream name (or relative substream path when `--store` is specified).
+        name: String,
+        /// Optional 3rd-party storage store name (`Get3rdPartyStorageStore`).
+        #[arg(long)]
+        store: Option<String>,
+        /// Write raw bytes to this file instead of printing UTF-8/summary to stdout.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Create or update a 3rd-party stream or a substream inside a storage store.
+    Set {
+        /// Path to the modern (2015+) SolidWorks file.
+        file: PathBuf,
+        /// Stream name (or relative substream path when `--store` is specified).
+        name: String,
+        /// Optional 3rd-party storage store name (`Get3rdPartyStorageStore`).
+        #[arg(long)]
+        store: Option<String>,
+        /// Read raw payload bytes from this input file.
+        #[arg(long, conflicts_with = "text")]
+        input: Option<PathBuf>,
+        /// UTF-8 text payload to store.
+        #[arg(long, conflicts_with = "input")]
+        text: Option<String>,
+        /// Output SolidWorks file path. Defaults to overwriting the input file in place.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Remove a 3rd-party stream, an entire storage store, or a substream inside a store.
+    Remove {
+        /// Path to the modern (2015+) SolidWorks file.
+        file: PathBuf,
+        /// Stream name, or relative substream path when `--store` is set.
+        /// Omit `name` and pass `--store` alone to delete the entire storage store.
+        name: Option<String>,
+        /// Optional 3rd-party storage store name (`Delete3rdPartyStorageStore`).
+        #[arg(long)]
+        store: Option<String>,
+        /// Output SolidWorks file path. Defaults to overwriting the input file in place.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliPropType {
     Text,
@@ -278,6 +342,7 @@ fn dispatch(cli: Cli) -> Result<String, String> {
         Command::Configs { action } => match action {
             ConfigsAction::List { file, json } => run_configs_list(&file, json),
         },
+        Command::Thirdparty { action } => dispatch_thirdparty(action),
         Command::Bom {
             file,
             rules,
@@ -325,6 +390,39 @@ fn dispatch_cutlist(action: CutlistAction) -> Result<String, String> {
             config,
             output,
         } => run_cutlist_remove(&file, config, &item, &name, output.as_deref()),
+    }
+}
+
+fn dispatch_thirdparty(action: ThirdPartyAction) -> Result<String, String> {
+    match action {
+        ThirdPartyAction::List { file, json } => run_thirdparty_list(&file, json),
+        ThirdPartyAction::Get {
+            file,
+            name,
+            store,
+            output,
+        } => run_thirdparty_get(&file, &name, store.as_deref(), output.as_deref()),
+        ThirdPartyAction::Set {
+            file,
+            name,
+            store,
+            input,
+            text,
+            output,
+        } => run_thirdparty_set(
+            &file,
+            &name,
+            store.as_deref(),
+            input.as_deref(),
+            text.as_deref(),
+            output.as_deref(),
+        ),
+        ThirdPartyAction::Remove {
+            file,
+            name,
+            store,
+            output,
+        } => run_thirdparty_remove(&file, name.as_deref(), store.as_deref(), output.as_deref()),
     }
 }
 

@@ -343,3 +343,74 @@ fn rejects_empty_invalid_and_zip_opc_inputs() {
         Err(Error::UnsupportedFormat { .. })
     ));
 }
+
+#[test]
+fn third_party_streams_and_storage_stores_crud_roundtrip() {
+    let base = build_modern_container(&[("docProps/custom.xml", b"<Properties/>")]);
+    let mut editor = SwxEditor::from_bytes(&base).expect("open editor");
+
+    editor
+        .set_third_party_stream("AddInData", b"hello-addin".to_vec())
+        .expect("set simple stream");
+    editor
+        .set_third_party_stream("SecondStream", vec![1, 2, 3, 4])
+        .expect("set second stream");
+
+    let mut store_a = std::collections::BTreeMap::new();
+    store_a.insert("SubA".to_owned(), b"PayloadA".to_vec());
+    store_a.insert("Nested/SubB".to_owned(), b"PayloadB".to_vec());
+    store_a.insert("Large".to_owned(), vec![0xABu8; 5000]);
+    editor
+        .set_third_party_storage_store("StoreA", store_a.clone())
+        .expect("set StoreA");
+
+    let mut store_b = std::collections::BTreeMap::new();
+    store_b.insert("Only".to_owned(), b"KeepMe".to_vec());
+    editor
+        .set_third_party_storage_store("StoreB", store_b.clone())
+        .expect("set StoreB");
+
+    let saved = editor.to_bytes().expect("serialize");
+
+    assert_eq!(
+        SwxDocument::list_third_party_streams_from_bytes(&saved).expect("list streams"),
+        vec!["AddInData".to_owned(), "SecondStream".to_owned()]
+    );
+    assert_eq!(
+        SwxDocument::read_third_party_stream_from_bytes(&saved, "AddInData").expect("read stream"),
+        Some(b"hello-addin".to_vec())
+    );
+    assert_eq!(
+        SwxDocument::list_third_party_storage_stores_from_bytes(&saved).expect("list stores"),
+        vec!["StoreA".to_owned(), "StoreB".to_owned()]
+    );
+    assert_eq!(
+        SwxDocument::read_third_party_storage_store_from_bytes(&saved, "StoreA")
+            .expect("read StoreA"),
+        Some(store_a)
+    );
+
+    let mut editor2 = SwxEditor::from_bytes(&saved).expect("reopen editor");
+    assert!(editor2.remove_third_party_stream("SecondStream"));
+    assert!(!editor2.remove_third_party_stream("DoesNotExist"));
+    assert!(
+        editor2
+            .remove_third_party_storage_store("StoreA")
+            .expect("remove StoreA")
+    );
+    let saved2 = editor2.to_bytes().expect("serialize 2");
+
+    assert_eq!(
+        SwxDocument::list_third_party_streams_from_bytes(&saved2).expect("list streams 2"),
+        vec!["AddInData".to_owned()]
+    );
+    assert_eq!(
+        SwxDocument::list_third_party_storage_stores_from_bytes(&saved2).expect("list stores 2"),
+        vec!["StoreB".to_owned()]
+    );
+    assert_eq!(
+        SwxDocument::read_third_party_storage_store_from_bytes(&saved2, "StoreB")
+            .expect("read StoreB"),
+        Some(store_b)
+    );
+}

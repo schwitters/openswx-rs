@@ -15,6 +15,10 @@ use crate::internal::oleps_reader::{parse_oleps_summary_info, parse_oleps_user_d
 use crate::internal::reference_reader::extract_utf16_cad_references;
 use crate::internal::sheet_name_reader::parse_sheet_names;
 use crate::internal::stream_store::{StreamMap, get_stream};
+use crate::internal::third_party::{
+    list_third_party_storage_stores_from_bytes, list_third_party_streams_from_bytes,
+    read_third_party_storage_store_from_bytes, read_third_party_stream_from_bytes,
+};
 use crate::internal::xml_readers::{
     parse_components, parse_config_names, parse_core_xml, parse_cutlist_xml, parse_keywords_xml,
     parse_mass_prop_string, parse_mass_properties, parse_property_xml, parse_sw_information,
@@ -169,6 +173,99 @@ impl SwxDocument {
     #[must_use]
     pub fn virtual_components(&self) -> &[VirtualComponent] {
         &self.doc.virtual_components
+    }
+
+    /// Lists simple 3rd-party stream names (`ThirdPty/<name>`) on demand without
+    /// inflating unrelated streams. Supports both modern 2015+ and legacy OLE2 files.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`], [`Error::UnsupportedFormat`], or [`Error::InvalidFormat`].
+    pub fn list_third_party_streams(path: &Path) -> Result<Vec<String>> {
+        let data = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::list_third_party_streams_from_bytes(&data)
+    }
+
+    /// Lists simple 3rd-party stream names (`ThirdPty/<name>`) from raw file bytes.
+    ///
+    /// # Errors
+    /// Returns [`Error::UnsupportedFormat`] or [`Error::InvalidFormat`].
+    pub fn list_third_party_streams_from_bytes(data: &[u8]) -> Result<Vec<String>> {
+        list_third_party_streams_from_bytes(data)
+    }
+
+    /// Reads a single simple 3rd-party stream (`ThirdPty/<name>`, matching
+    /// `ISwDMDocument.Get3rdPartyStorage`) on demand. Supports modern 2015+ and OLE2 files.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`], [`Error::InvalidArgument`], [`Error::UnsupportedFormat`],
+    /// or [`Error::InvalidFormat`].
+    pub fn read_third_party_stream(path: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+        let data = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::read_third_party_stream_from_bytes(&data, name)
+    }
+
+    /// Reads a single simple 3rd-party stream (`ThirdPty/<name>`) from raw file bytes.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`], [`Error::UnsupportedFormat`], or [`Error::InvalidFormat`].
+    pub fn read_third_party_stream_from_bytes(data: &[u8], name: &str) -> Result<Option<Vec<u8>>> {
+        read_third_party_stream_from_bytes(data, name)
+    }
+
+    /// Lists top-level 3rd-party storage store names (`Get3rdPartyStorageStore`) on demand.
+    /// Supports both modern 2015+ and legacy OLE2 files.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`], [`Error::UnsupportedFormat`], or [`Error::InvalidFormat`].
+    pub fn list_third_party_storage_stores(path: &Path) -> Result<Vec<String>> {
+        let data = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::list_third_party_storage_stores_from_bytes(&data)
+    }
+
+    /// Lists top-level 3rd-party storage store names from raw file bytes.
+    ///
+    /// # Errors
+    /// Returns [`Error::UnsupportedFormat`] or [`Error::InvalidFormat`].
+    pub fn list_third_party_storage_stores_from_bytes(data: &[u8]) -> Result<Vec<String>> {
+        list_third_party_storage_stores_from_bytes(data)
+    }
+
+    /// Reads all substreams belonging to 3rd-party storage `store_name`
+    /// (`ISwDMDocument.Get3rdPartyStorageStore`) as relative paths (`"SubA"`, `"Nested/SubB"`).
+    /// Supports both modern 2015+ and legacy OLE2 files.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`], [`Error::InvalidArgument`], [`Error::UnsupportedFormat`],
+    /// or [`Error::InvalidFormat`].
+    pub fn read_third_party_storage_store(
+        path: &Path,
+        store_name: &str,
+    ) -> Result<Option<BTreeMap<String, Vec<u8>>>> {
+        let data = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::read_third_party_storage_store_from_bytes(&data, store_name)
+    }
+
+    /// Reads all substreams belonging to 3rd-party storage `store_name` from raw file bytes.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`], [`Error::UnsupportedFormat`], or [`Error::InvalidFormat`].
+    pub fn read_third_party_storage_store_from_bytes(
+        data: &[u8],
+        store_name: &str,
+    ) -> Result<Option<BTreeMap<String, Vec<u8>>>> {
+        read_third_party_storage_store_from_bytes(data, store_name)
     }
 }
 

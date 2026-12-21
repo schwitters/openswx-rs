@@ -565,6 +565,60 @@ fn match_eocd_at(data: &[u8], root: usize) -> Option<(usize, usize, usize)> {
     Some((cd_start, root, usize::from(count)))
 }
 
+fn scan_cd_entries(
+    data: &[u8],
+    cd_start: usize,
+    cd_end: usize,
+    count: usize,
+    key: u32,
+) -> Option<Vec<(String, usize)>> {
+    const CENTRAL_FIXED_LEN: usize = 46;
+    const OUTER_LEN: usize = 8;
+    let mut pos = cd_start;
+    let mut entries = Vec::with_capacity(count);
+
+    for _ in 0..count {
+        let fixed_end = pos.checked_add(CENTRAL_FIXED_LEN)?;
+        if fixed_end > cd_end
+            || data.get(pos.saturating_add(6)..pos.saturating_add(12))
+                != Some(MARKER_PREFIX.as_slice())
+        {
+            return None;
+        }
+        let name_len = usize::from(read_u16_le_at(data, pos.saturating_add(28))?);
+        let extra_len = usize::from(read_u16_le_at(data, pos.saturating_add(30))?);
+        let comment_len = usize::from(read_u16_le_at(data, pos.saturating_add(32))?);
+        let local_rel = usize::try_from(read_u32_le_at(data, pos.saturating_add(42))?).ok()?;
+        let name_end = fixed_end.checked_add(name_len)?;
+        let name = rol_decode(data.get(fixed_end..name_end)?, key);
+        if !is_valid_stream_name(&name) {
+            return None;
+        }
+        entries.push((name, OUTER_LEN.saturating_add(local_rel).saturating_add(4)));
+        pos = name_end.checked_add(extra_len)?.checked_add(comment_len)?;
+    }
+    if pos > cd_end {
+        return None;
+    }
+    Some(entries)
+}
+
+fn find_cd_entries(data: &[u8]) -> Option<(u32, Vec<(String, usize)>)> {
+    if data.len() < 30 {
+        return None;
+    }
+    let key = u32::from(*data.get(7)?);
+    let max_root = data.len().saturating_sub(22);
+    for root in (8..=max_root).rev() {
+        if let Some((cd_start, cd_end, count)) = match_eocd_at(data, root)
+            && let Some(entries) = scan_cd_entries(data, cd_start, cd_end, count, key)
+        {
+            return Some((key, entries));
+        }
+    }
+    None
+}
+
 fn read_metadata_from_cd(
     data: &[u8],
     cd_start: usize,
@@ -573,59 +627,9 @@ fn read_metadata_from_cd(
     key: u32,
     streams: &mut StreamMap,
 ) -> bool {
-    const CENTRAL_FIXED_LEN: usize = 46;
-    const OUTER_LEN: usize = 8;
-    let mut pos = cd_start;
-    let mut entries = Vec::with_capacity(count);
-
-    for _ in 0..count {
-        let Some(fixed_end) = pos.checked_add(CENTRAL_FIXED_LEN) else {
-            return false;
-        };
-        if fixed_end > cd_end
-            || data.get(pos.saturating_add(6)..pos.saturating_add(12))
-                != Some(MARKER_PREFIX.as_slice())
-        {
-            return false;
-        }
-        let Some(name_len) = read_u16_le_at(data, pos.saturating_add(28)).map(usize::from) else {
-            return false;
-        };
-        let Some(extra_len) = read_u16_le_at(data, pos.saturating_add(30)).map(usize::from) else {
-            return false;
-        };
-        let Some(comment_len) = read_u16_le_at(data, pos.saturating_add(32)).map(usize::from)
-        else {
-            return false;
-        };
-        let Some(local_rel) =
-            read_u32_le_at(data, pos.saturating_add(42)).and_then(|v| usize::try_from(v).ok())
-        else {
-            return false;
-        };
-        let Some(name_end) = fixed_end.checked_add(name_len) else {
-            return false;
-        };
-        let Some(name_bytes) = data.get(fixed_end..name_end) else {
-            return false;
-        };
-        let name = rol_decode(name_bytes, key);
-        if !is_valid_stream_name(&name) {
-            return false;
-        }
-        entries.push((name, OUTER_LEN.saturating_add(local_rel).saturating_add(4)));
-        let Some(next) = name_end
-            .checked_add(extra_len)
-            .and_then(|p| p.checked_add(comment_len))
-        else {
-            return false;
-        };
-        pos = next;
-    }
-    if pos > cd_end {
+    let Some(entries) = scan_cd_entries(data, cd_start, cd_end, count, key) else {
         return false;
-    }
-
+    };
     for (name, local_marker) in entries {
         if should_inflate_for_metadata(&name) {
             let mut none_insp = None;
@@ -635,6 +639,38 @@ fn read_metadata_from_cd(
         }
     }
     !streams.is_empty()
+}
+
+/// Lists all stream names in a modern SolidWorks 2015+ file without inflating payloads.
+pub(crate) fn list_modern_stream_names(data: &[u8]) -> Option<Vec<String>> {
+    if let Some((_, entries)) = find_cd_entries(data) {
+        return Some(entries.into_iter().map(|(name, _)| name).collect());
+    }
+    let mut streams = StreamMap::new();
+    if parse_modern_format(data, &mut streams, None) {
+        return Some(streams.into_keys().collect());
+    }
+    None
+}
+
+/// Reads and inflates a single named stream from a modern SolidWorks 2015+ file on demand.
+pub(crate) fn read_single_modern_stream(data: &[u8], target_name: &str) -> Option<Vec<u8>> {
+    if let Some((key, entries)) = find_cd_entries(data) {
+        for (name, local_marker) in entries {
+            if name == target_name {
+                let mut streams = StreamMap::new();
+                let mut none_insp = None;
+                let _ = parse_chunk_at(data, local_marker, key, &mut streams, &mut none_insp);
+                return streams.remove(target_name);
+            }
+        }
+        return None;
+    }
+    let mut streams = StreamMap::new();
+    if parse_modern_format(data, &mut streams, None) {
+        return streams.remove(target_name);
+    }
+    None
 }
 
 #[cfg(test)]

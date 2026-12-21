@@ -326,6 +326,187 @@ pub(crate) fn run_bom(
     Ok(out)
 }
 
+#[derive(Debug, Serialize)]
+struct ThirdPartyListDump {
+    streams: Vec<String>,
+    stores: BTreeMap<String, Vec<String>>,
+}
+
+/// Lists 3rd-party streams and storage stores from a modern or legacy OLE2 file.
+pub fn run_thirdparty_list(file: &Path, json: bool) -> Result<String, String> {
+    let streams = SwxDocument::list_third_party_streams(file).map_err(|e| e.to_string())?;
+    let store_names =
+        SwxDocument::list_third_party_storage_stores(file).map_err(|e| e.to_string())?;
+    let mut stores = BTreeMap::new();
+    for sname in store_names {
+        let entries = SwxDocument::read_third_party_storage_store(file, &sname)
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        stores.insert(sname, entries.into_keys().collect());
+    }
+    if json {
+        return serde_json::to_string_pretty(&ThirdPartyListDump { streams, stores })
+            .map_err(|e| e.to_string());
+    }
+    let mut lines = Vec::new();
+    for s in streams {
+        lines.push(format!("stream: {s}"));
+    }
+    for (store, keys) in stores {
+        for key in keys {
+            lines.push(format!("store: {store}/{key}"));
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Reads a 3rd-party stream or a substream inside a storage store.
+pub fn run_thirdparty_get(
+    file: &Path,
+    name: &str,
+    store: Option<&str>,
+    output: Option<&Path>,
+) -> Result<String, String> {
+    let bytes = if let Some(store_name) = store {
+        let Some(entries) = SwxDocument::read_third_party_storage_store(file, store_name)
+            .map_err(|e| e.to_string())?
+        else {
+            return Err(format!("3rd-party storage store '{store_name}' not found"));
+        };
+        entries
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("substream '{name}' not found in store '{store_name}'"))?
+    } else {
+        SwxDocument::read_third_party_stream(file, name)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("3rd-party stream '{name}' not found"))?
+    };
+
+    if let Some(out_path) = output {
+        std::fs::write(out_path, &bytes)
+            .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
+        return Ok(format!(
+            "Wrote {} bytes to {}",
+            bytes.len(),
+            out_path.display()
+        ));
+    }
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => Ok(text.to_owned()),
+        Err(_) => Ok(format!(
+            "<binary payload: {} bytes; pass --output <file> to export>",
+            bytes.len()
+        )),
+    }
+}
+
+/// Creates or updates a 3rd-party stream or a substream inside a storage store.
+pub fn run_thirdparty_set(
+    file: &Path,
+    name: &str,
+    store: Option<&str>,
+    input: Option<&Path>,
+    text: Option<&str>,
+    output: Option<&Path>,
+) -> Result<String, String> {
+    let payload = match (input, text) {
+        (Some(in_path), None) => std::fs::read(in_path)
+            .map_err(|e| format!("failed to read '{}': {e}", in_path.display()))?,
+        (None, Some(t)) => t.as_bytes().to_vec(),
+        _ => return Err("specify either --input <file> or --text <utf8>".to_owned()),
+    };
+    let len = payload.len();
+    let mut editor = SwxEditor::open(file).map_err(|e| e.to_string())?;
+    let target = output.unwrap_or(file);
+    if let Some(store_name) = store {
+        let mut entries = editor
+            .third_party_storage_store(store_name)
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        entries.insert(name.to_owned(), payload);
+        editor
+            .set_third_party_storage_store(store_name, entries)
+            .map_err(|e| e.to_string())?;
+        editor.save(target).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "Updated 3rd-party store '{store_name}/{name}' ({len} bytes) in {}",
+            target.display()
+        ))
+    } else {
+        editor
+            .set_third_party_stream(name, payload)
+            .map_err(|e| e.to_string())?;
+        editor.save(target).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "Updated 3rd-party stream '{name}' ({len} bytes) in {}",
+            target.display()
+        ))
+    }
+}
+
+/// Removes a 3rd-party stream, an entire storage store, or a single substream inside a store.
+pub fn run_thirdparty_remove(
+    file: &Path,
+    name: Option<&str>,
+    store: Option<&str>,
+    output: Option<&Path>,
+) -> Result<String, String> {
+    let mut editor = SwxEditor::open(file).map_err(|e| e.to_string())?;
+    let target = output.unwrap_or(file);
+    match (store, name) {
+        (Some(store_name), None) => {
+            if !editor
+                .remove_third_party_storage_store(store_name)
+                .map_err(|e| e.to_string())?
+            {
+                return Err(format!("3rd-party storage store '{store_name}' not found"));
+            }
+            editor.save(target).map_err(|e| e.to_string())?;
+            Ok(format!(
+                "Removed 3rd-party storage store '{store_name}' from {}",
+                target.display()
+            ))
+        }
+        (Some(store_name), Some(sub_name)) => {
+            let mut entries = editor
+                .third_party_storage_store(store_name)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("3rd-party storage store '{store_name}' not found"))?;
+            if entries.remove(sub_name).is_none() {
+                return Err(format!(
+                    "substream '{sub_name}' not found in store '{store_name}'"
+                ));
+            }
+            if entries.is_empty() {
+                let _ = editor
+                    .remove_third_party_storage_store(store_name)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                editor
+                    .set_third_party_storage_store(store_name, entries)
+                    .map_err(|e| e.to_string())?;
+            }
+            editor.save(target).map_err(|e| e.to_string())?;
+            Ok(format!(
+                "Removed substream '{store_name}/{sub_name}' from {}",
+                target.display()
+            ))
+        }
+        (None, Some(stream_name)) => {
+            if !editor.remove_third_party_stream(stream_name) {
+                return Err(format!("3rd-party stream '{stream_name}' not found"));
+            }
+            editor.save(target).map_err(|e| e.to_string())?;
+            Ok(format!(
+                "Removed 3rd-party stream '{stream_name}' from {}",
+                target.display()
+            ))
+        }
+        (None, None) => Err("specify a stream name or --store <store_name>".to_owned()),
+    }
+}
+
 fn select_properties(
     doc: &Document,
     config_index: Option<i32>,

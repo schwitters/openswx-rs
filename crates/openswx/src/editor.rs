@@ -5,6 +5,7 @@
 //! references, or replacing arbitrary streams, and rewrites the file preserving
 //! its original outer header and container signature tokens.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::error::{Error, Result};
@@ -13,6 +14,11 @@ use crate::internal::modern_writer::ModernEnvelope;
 use crate::internal::property_writer::{remove_property_xml, upsert_property_xml};
 use crate::internal::reference_writer::{
     replace_compinstancetree_path, replace_keywords_path, replace_utf16_binary_path,
+};
+use crate::internal::third_party::{
+    THIRD_PARTY_PREFIX, THIRD_PARTY_STORE_STREAM, decode_storage_store_blob,
+    encode_storage_store_blob, extract_store_from_map, store_names_from_map,
+    validate_third_party_name,
 };
 
 pub use crate::internal::property_writer::PropertyValue;
@@ -266,6 +272,136 @@ impl SwxEditor {
     /// Removes stream `name`, returning `true` if it existed.
     pub fn remove_stream(&mut self, name: &str) -> bool {
         self.envelope.remove_stream(name)
+    }
+
+    /// Lists all simple 3rd-party stream names (`ThirdPty/<name>`).
+    #[must_use]
+    pub fn third_party_stream_names(&self) -> Vec<&str> {
+        self.envelope
+            .stream_names()
+            .into_iter()
+            .filter_map(|n| n.strip_prefix(THIRD_PARTY_PREFIX))
+            .filter(|n| !n.is_empty())
+            .collect()
+    }
+
+    /// Returns the raw bytes of simple 3rd-party stream `name` (`ThirdPty/<name>`),
+    /// matching `ISwDMDocument.Get3rdPartyStorage`.
+    #[must_use]
+    pub fn third_party_stream(&self, name: &str) -> Option<&[u8]> {
+        self.envelope.stream(&format!("{THIRD_PARTY_PREFIX}{name}"))
+    }
+
+    /// Creates or replaces simple 3rd-party stream `name` (`ThirdPty/<name>`),
+    /// matching `ISwDMDocument.Get3rdPartyStorage(name, true)`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] if `name` is invalid.
+    pub fn set_third_party_stream(&mut self, name: &str, payload: Vec<u8>) -> Result<()> {
+        validate_third_party_name(name)?;
+        self.envelope
+            .set_stream(&format!("{THIRD_PARTY_PREFIX}{name}"), payload)
+    }
+
+    /// Removes simple 3rd-party stream `name` (`ThirdPty/<name>`), matching
+    /// `ISwDMDocument.Delete3rdPartyStorage`. Returns `true` if it existed.
+    pub fn remove_third_party_stream(&mut self, name: &str) -> bool {
+        self.envelope
+            .remove_stream(&format!("{THIRD_PARTY_PREFIX}{name}"))
+    }
+
+    /// Lists all top-level 3rd-party storage store names inside `ThirdPtyStore/ThirdPtySTGStore`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidFormat`] if an existing `ThirdPtySTGStore` stream is malformed.
+    pub fn third_party_storage_store_names(&self) -> Result<Vec<String>> {
+        let Some(blob) = self.envelope.stream(THIRD_PARTY_STORE_STREAM) else {
+            return Ok(Vec::new());
+        };
+        let all = decode_storage_store_blob(blob)?;
+        Ok(store_names_from_map(&all))
+    }
+
+    /// Reads all substreams belonging to 3rd-party storage `store_name`
+    /// (`ISwDMDocument.Get3rdPartyStorageStore`) as relative paths (`"SubA"`, `"Nested/SubB"`).
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] if `store_name` is invalid, or
+    /// [`Error::InvalidFormat`] if `ThirdPtySTGStore` is malformed.
+    pub fn third_party_storage_store(
+        &self,
+        store_name: &str,
+    ) -> Result<Option<BTreeMap<String, Vec<u8>>>> {
+        validate_third_party_name(store_name)?;
+        let Some(blob) = self.envelope.stream(THIRD_PARTY_STORE_STREAM) else {
+            return Ok(None);
+        };
+        let all = decode_storage_store_blob(blob)?;
+        Ok(extract_store_from_map(&all, store_name))
+    }
+
+    /// Creates or replaces 3rd-party storage `store_name` inside `ThirdPtyStore/ThirdPtySTGStore`,
+    /// matching `ISwDMDocument.Get3rdPartyStorageStore(store_name, true)`.
+    ///
+    /// Keys in `entries` are relative paths inside `store_name` (e.g. `"SubA"`, `"Nested/SubB"`).
+    /// Other stores inside `ThirdPtySTGStore` are preserved.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] if `store_name`, `entries` (empty), or any relative
+    /// path is invalid, [`Error::InvalidFormat`] if an existing `ThirdPtySTGStore` is malformed,
+    /// or [`Error::ResourceLimit`] if the embedded CFB exceeds limits.
+    pub fn set_third_party_storage_store(
+        &mut self,
+        store_name: &str,
+        entries: BTreeMap<String, Vec<u8>>,
+    ) -> Result<()> {
+        validate_third_party_name(store_name)?;
+        if entries.is_empty() {
+            return Err(Error::InvalidArgument {
+                reason: "3rd-party storage store must contain at least one stream".to_owned(),
+            });
+        }
+        let mut all = match self.envelope.stream(THIRD_PARTY_STORE_STREAM) {
+            Some(blob) => decode_storage_store_blob(blob)?,
+            None => BTreeMap::new(),
+        };
+        let prefix = format!("{store_name}/");
+        all.retain(|k, _| !k.starts_with(&prefix));
+        for (rel_path, data) in entries {
+            all.insert(format!("{prefix}{rel_path}"), data);
+        }
+        let encoded = encode_storage_store_blob(&all)?;
+        self.envelope.set_stream(THIRD_PARTY_STORE_STREAM, encoded)
+    }
+
+    /// Removes 3rd-party storage `store_name` from `ThirdPtyStore/ThirdPtySTGStore`,
+    /// matching `ISwDMDocument.Delete3rdPartyStorageStore`.
+    ///
+    /// Returns `Ok(true)` if the store existed and was removed, or `Ok(false)` if absent.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] if `store_name` is invalid, or
+    /// [`Error::InvalidFormat`] if `ThirdPtySTGStore` is malformed.
+    pub fn remove_third_party_storage_store(&mut self, store_name: &str) -> Result<bool> {
+        validate_third_party_name(store_name)?;
+        let Some(blob) = self.envelope.stream(THIRD_PARTY_STORE_STREAM) else {
+            return Ok(false);
+        };
+        let mut all = decode_storage_store_blob(blob)?;
+        let prefix = format!("{store_name}/");
+        let before = all.len();
+        all.retain(|k, _| !k.starts_with(&prefix));
+        if all.len() == before {
+            return Ok(false);
+        }
+        if all.is_empty() {
+            self.envelope.remove_stream(THIRD_PARTY_STORE_STREAM);
+        } else {
+            let encoded = encode_storage_store_blob(&all)?;
+            self.envelope
+                .set_stream(THIRD_PARTY_STORE_STREAM, encoded)?;
+        }
+        Ok(true)
     }
 
     /// Serializes the edited container back into a valid SolidWorks 2015+ byte stream.
