@@ -163,7 +163,7 @@ fn custom_properties_crud_global_and_per_configuration() {
             .properties
             .get("Description")
             .map(String::as_str),
-        Some("Bracket <A&B> \"1\"")
+        None
     );
     let mp = doc.configurations()[0].mass_properties.expect("mass props");
     assert!((mp.mass - 39.25).abs() < 1e-9);
@@ -197,11 +197,17 @@ fn custom_properties_remove_and_argument_validation() {
     let doc2 = SwxDocument::from_bytes(&saved2, DocumentType::Part).expect("parse saved 2");
     assert!(!doc2.global_properties().contains_key("Revision"));
     assert_eq!(
+        doc2.global_properties()
+            .get("Description")
+            .map(String::as_str),
+        Some("Bracket <A&B> \"1\"")
+    );
+    assert_eq!(
         doc2.configurations()[0]
             .properties
             .get("Description")
             .map(String::as_str),
-        Some("Bracket <A&B> \"1\"")
+        None
     );
 }
 

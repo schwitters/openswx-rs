@@ -341,35 +341,17 @@ fn resolve_config_name(
 }
 
 fn load_configuration_properties(streams: &StreamMap, n: i32) -> BTreeMap<String, String> {
-    let mut props = {
-        let global_span = get_stream(streams, "docProps/custom.xml");
-        if !global_span.is_empty() {
-            parse_property_xml(global_span)
-        } else {
-            let doc_summary = get_stream(streams, "DocumentSummaryInformation");
-            if !doc_summary.is_empty() {
-                parse_oleps_user_defined(doc_summary)
-            } else {
-                BTreeMap::new()
-            }
-        }
-    };
     let cfg_props_key = format!("docProps/Config-{n}-Properties.xml");
     let cfg_props_span = get_stream(streams, &cfg_props_key);
     if !cfg_props_span.is_empty() {
-        for (k, v) in parse_property_xml(cfg_props_span) {
-            props.insert(k, v);
-        }
-    } else {
-        let legacy_key = format!("Config-{n}-Properties");
-        let legacy_span = get_stream(streams, &legacy_key);
-        if !legacy_span.is_empty() {
-            for (k, v) in parse_oleps_user_defined(legacy_span) {
-                props.insert(k, v);
-            }
-        }
+        return parse_property_xml(cfg_props_span);
     }
-    props
+    let legacy_key = format!("Config-{n}-Properties");
+    let legacy_span = get_stream(streams, &legacy_key);
+    if !legacy_span.is_empty() {
+        return parse_oleps_user_defined(legacy_span);
+    }
+    BTreeMap::new()
 }
 
 fn load_configuration_mass_properties(
@@ -573,6 +555,48 @@ fn build_all_configurations(
     configs
 }
 
+fn extract_sheets_from_sw_info(streams: &StreamMap) -> Vec<Sheet> {
+    let info = {
+        let xml_span = get_stream(streams, "docProps/ISolidWorksInformation.xml");
+        if !xml_span.is_empty() {
+            parse_sw_information(xml_span)
+        } else {
+            let legacy_span = get_stream(streams, "ISolidWorksInformation");
+            if !legacy_span.is_empty() {
+                parse_oleps_user_defined(legacy_span)
+            } else {
+                return Vec::new();
+            }
+        }
+    };
+
+    let names: Vec<String> = if let Some(all_names) = info.get("SW-All Sheet Names") {
+        all_names
+            .split('@')
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    } else if let Some(single) = info
+        .get("SW-Sheet Name")
+        .or_else(|| info.get("SW-Blattname"))
+        .filter(|s| !s.is_empty())
+    {
+        vec![single.clone()]
+    } else {
+        Vec::new()
+    };
+
+    names
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| Sheet {
+            name,
+            preview_png: get_preview_png(streams, &format!("Images/Sheet_{i}")),
+            views: Vec::new(),
+        })
+        .collect()
+}
+
 fn build_sheets(streams: &StreamMap) -> Vec<Sheet> {
     let kw_span = get_stream(streams, "swXmlContents/KeyWords");
     if !kw_span.is_empty() {
@@ -595,18 +619,22 @@ fn build_sheets(streams: &StreamMap) -> Vec<Sheet> {
     }
 
     let names_span = get_stream(streams, "SheetPreviews/SheetNames");
-    if names_span.is_empty() {
-        return Vec::new();
+    if !names_span.is_empty() {
+        let sheets: Vec<Sheet> = parse_sheet_names(names_span)
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| Sheet {
+                name,
+                preview_png: get_preview_png(streams, &format!("Images/Sheet_{i}")),
+                views: Vec::new(),
+            })
+            .collect();
+        if !sheets.is_empty() {
+            return sheets;
+        }
     }
-    parse_sheet_names(names_span)
-        .into_iter()
-        .enumerate()
-        .map(|(i, name)| Sheet {
-            name,
-            preview_png: get_preview_png(streams, &format!("Images/Sheet_{i}")),
-            views: Vec::new(),
-        })
-        .collect()
+
+    extract_sheets_from_sw_info(streams)
 }
 
 #[cfg(test)]

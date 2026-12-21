@@ -260,8 +260,15 @@ fn build_comp_lookup(root: Node<'_, '_>) -> CompInstanceLookup {
 }
 
 fn parse_sw_reference(ref_node: Node<'_, '_>, lookup: &CompInstanceLookup) -> Component {
+    let base_name = ref_node.attribute("swName").unwrap_or_default();
+    let ref_num = ref_node.attribute("swReferenceNumber").unwrap_or_default();
+    let name = if !base_name.is_empty() && !ref_num.is_empty() {
+        format!("{base_name}-{ref_num}")
+    } else {
+        base_name.to_owned()
+    };
     let mut comp = Component {
-        name: ref_node.attribute("swName").unwrap_or_default().to_owned(),
+        name,
         ..Component::default()
     };
     if ref_node.attribute("swSuppressed").is_none() {
