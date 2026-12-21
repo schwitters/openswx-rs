@@ -69,6 +69,12 @@ enum Command {
         /// Maximum recursion depth (0 = root only, 1 = direct children, omit = unlimited).
         #[arg(long)]
         max_depth: Option<usize>,
+        /// Explicit root configuration name to activate.
+        #[arg(long = "config")]
+        config_name: Option<String>,
+        /// Disable weldment cut-list expansion.
+        #[arg(long)]
+        no_cutlists: bool,
         /// Output complete BOM and diagnostics as JSON instead of an ASCII tree.
         #[arg(long)]
         json: bool,
@@ -277,8 +283,18 @@ fn dispatch(cli: Cli) -> Result<String, String> {
             rules,
             search_dirs,
             max_depth,
+            config_name,
+            no_cutlists,
             json,
-        } => run_bom(&file, rules.as_deref(), &search_dirs, max_depth, json),
+        } => run_bom(
+            &file,
+            rules.as_deref(),
+            &search_dirs,
+            max_depth,
+            config_name.as_deref(),
+            no_cutlists,
+            json,
+        ),
     }
 }
 

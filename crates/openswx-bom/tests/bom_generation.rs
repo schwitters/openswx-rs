@@ -8,7 +8,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use openswx::{Component, Configuration, CutListItem, Document, DocumentType, Sheet, SheetView};
-use openswx_bom::{BomConfig, BomError, InMemoryResolver, build_bom, format_bom_tree};
+use openswx_bom::{
+    AggregationMode, BomConfig, BomError, DrawingMode, InMemoryResolver, build_bom,
+    build_bom_with_callback, format_bom_tree,
+};
 
 fn props(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
@@ -346,4 +349,95 @@ fn max_depth_limits_recursive_expansion() {
     .expect("full");
     assert_eq!(r_full.root.children[0].children.len(), 1);
     assert_eq!(r_full.root.children[0].children[0].number, "300");
+}
+
+fn build_multi_config_resolver() -> InMemoryResolver {
+    let mut resolver = InMemoryResolver::default();
+    let screw = Document {
+        doc_type: DocumentType::Part,
+        configurations: vec![
+            Configuration {
+                index: 0,
+                name: "M8x20".to_owned(),
+                ..Configuration::default()
+            },
+            Configuration {
+                index: 1,
+                name: "M8x30".to_owned(),
+                ..Configuration::default()
+            },
+        ],
+        ..Document::default()
+    };
+    let mut c1 = comp("Screw-1", r"C:\Std\Screw.SLDPRT", false);
+    c1.configuration_name = "M8x20".to_owned();
+    let mut c2 = comp("Screw-2", r"C:\Std\Screw.SLDPRT", false);
+    c2.configuration_name = "M8x20".to_owned();
+    let mut c3 = comp("Screw-3", r"C:\Std\Screw.SLDPRT", false);
+    c3.configuration_name = "M8x30".to_owned();
+    resolver.insert("Screw.SLDPRT", screw);
+    resolver.insert(
+        "Top.SLDASM",
+        Document {
+            doc_type: DocumentType::Assembly,
+            configurations: vec![Configuration {
+                name: "Default".to_owned(),
+                components: vec![c1, c2, c3],
+                ..Configuration::default()
+            }],
+            ..Document::default()
+        },
+    );
+    resolver.insert(
+        "Multi.SLDDRW",
+        Document {
+            doc_type: DocumentType::Drawing,
+            sheets: vec![Sheet {
+                name: "Sheet1".to_owned(),
+                preview_png: Vec::new(),
+                views: vec![
+                    SheetView {
+                        name: "V1".to_owned(),
+                        referenced_document: r"C:\Assy\Top.SLDASM".to_owned(),
+                        referenced_configuration: "Default".to_owned(),
+                    },
+                    SheetView {
+                        name: "V2".to_owned(),
+                        referenced_document: r"C:\Std\Screw.SLDPRT".to_owned(),
+                        referenced_configuration: "M8x30".to_owned(),
+                    },
+                ],
+            }],
+            ..Document::default()
+        },
+    );
+    resolver
+}
+
+#[test]
+fn path_and_config_aggregation_multi_model_drawing_and_callback() {
+    let mut resolver = build_multi_config_resolver();
+    let cfg = BomConfig {
+        aggregation_mode: AggregationMode::ByPathAndConfig,
+        drawing_mode: DrawingMode::MultiModel,
+        ..BomConfig::default()
+    };
+    let mut visited_order = Vec::new();
+    let res = build_bom_with_callback(
+        Path::new("Multi.SLDDRW"),
+        &cfg,
+        &mut resolver,
+        &mut |node| visited_order.push(node.name.clone()),
+    )
+    .expect("multi-model bom");
+
+    assert_eq!(res.root.doc_type, DocumentType::Drawing);
+    assert_eq!(res.root.children.len(), 2);
+    let top = &res.root.children[0];
+    assert_eq!(top.children.len(), 2);
+    assert_eq!(top.children[0].configuration, "M8x20");
+    assert_eq!(top.children[0].quantity, 2);
+    assert_eq!(top.children[1].configuration, "M8x30");
+    assert_eq!(top.children[1].quantity, 1);
+    assert_eq!(visited_order.last().map(String::as_str), Some("Multi"));
 }

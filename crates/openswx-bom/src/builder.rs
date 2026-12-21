@@ -5,13 +5,19 @@ use std::path::{Path, PathBuf};
 
 use openswx::{Component, Configuration, CutListItem, Document, DocumentType};
 
-use crate::config::BomConfig;
+use crate::config::{AggregationMode, BomConfig, DrawingMode};
 use crate::error::{BomError, Result};
 use crate::model::{BomDiagnostic, BomNode, BomResult, DiagnosticSeverity};
 use crate::resolver::{DocumentResolver, extract_filename};
 use crate::validator::{check_drawing_view_consistency, validate_bom_tree};
 
 const PART_IN_PART_GUID_PROP: &str = "5ADABB403F1A11E2A25F0800200C9A66";
+
+struct BuildState<'a> {
+    config: &'a BomConfig,
+    resolver: &'a mut dyn DocumentResolver,
+    visited: BTreeSet<String>,
+}
 
 /// Builds and validates a Bill of Materials starting from `entry_path` (`.SLDDRW`,
 /// `.SLDASM`, or `.SLDPRT`).
@@ -24,6 +30,24 @@ pub fn build_bom(
     config: &BomConfig,
     resolver: &mut dyn DocumentResolver,
 ) -> Result<BomResult> {
+    build_bom_with_callback(entry_path, config, resolver, &mut |_| {})
+}
+
+/// Builds and validates a Bill of Materials, invoking `item_callback` bottom-up
+/// on every constructed [`BomNode`] (children before parents) prior to validation.
+///
+/// # Errors
+/// Returns [`BomError`] if the entry document cannot be resolved, has an ambiguous
+/// drawing configuration, or lacks an enforced configuration.
+pub fn build_bom_with_callback<F>(
+    entry_path: &Path,
+    config: &BomConfig,
+    resolver: &mut dyn DocumentResolver,
+    item_callback: &mut F,
+) -> Result<BomResult>
+where
+    F: FnMut(&mut BomNode),
+{
     let entry_str = entry_path.to_string_lossy().into_owned();
     let (resolved_path, entry_doc) = resolver
         .resolve(&entry_str, entry_path.parent())
@@ -33,25 +57,143 @@ pub fn build_bom(
 
     let drawing_diags =
         check_drawing_view_consistency(&resolved_path, &entry_doc, config, resolver);
-    let (root_path, root_doc, config_name) =
-        resolve_root_model(&resolved_path, &entry_doc, config, resolver)?;
 
-    let mut visited = BTreeSet::new();
-    let mut root = build_node(
-        &root_path,
-        &root_doc,
-        &config_name,
+    let mut state = BuildState {
         config,
         resolver,
-        &mut visited,
-        0,
-    )?;
+        visited: BTreeSet::new(),
+    };
+    let mut root = if entry_doc.doc_type == DocumentType::Drawing
+        && config.drawing_mode == DrawingMode::MultiModel
+    {
+        build_multi_model_drawing(&resolved_path, &entry_doc, &mut state)?
+    } else {
+        let (root_path, root_doc, config_name) =
+            resolve_root_model(&resolved_path, &entry_doc, state.config, state.resolver)?;
+        build_node(&root_path, &root_doc, &config_name, None, &mut state, 0)?
+    };
 
+    apply_callback_bottom_up(&mut root, item_callback);
     validate_bom_tree(&mut root, config);
     let mut diagnostics = drawing_diags;
     collect_node_diagnostics(&root, &mut diagnostics);
 
     Ok(BomResult { root, diagnostics })
+}
+
+fn apply_callback_bottom_up<F: FnMut(&mut BomNode)>(node: &mut BomNode, cb: &mut F) {
+    for child in &mut node.children {
+        apply_callback_bottom_up(child, cb);
+    }
+    cb(node);
+}
+
+fn build_multi_model_drawing(
+    drawing_path: &Path,
+    drawing: &Document,
+    state: &mut BuildState<'_>,
+) -> Result<BomNode> {
+    let fields = map_properties(&drawing.global_properties, state.config);
+    let mut root = BomNode {
+        name: file_stem_or_name(drawing_path),
+        number: fields.get("number").cloned().unwrap_or_default(),
+        kind: "DRW".to_owned(),
+        doc_type: DocumentType::Drawing,
+        configuration: String::new(),
+        source_path: Some(drawing_path.display().to_string()),
+        windows_path: None,
+        quantity: 1,
+        count: 1,
+        dim1: None,
+        dim2: None,
+        material_number: None,
+        is_cutlist_item: false,
+        is_part_in_part: false,
+        is_synthesized: false,
+        is_missing: false,
+        fields,
+        diagnostics: Vec::new(),
+        children: Vec::new(),
+    };
+    populate_drawing_children(drawing_path, drawing, &mut root, state)?;
+    Ok(root)
+}
+
+fn populate_drawing_children(
+    drawing_path: &Path,
+    drawing: &Document,
+    root: &mut BomNode,
+    state: &mut BuildState<'_>,
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for sheet in &drawing.sheets {
+        for view in &sheet.views {
+            if view.referenced_document.is_empty() {
+                continue;
+            }
+            let key = (
+                view.referenced_document.to_ascii_lowercase(),
+                view.referenced_configuration.to_ascii_lowercase(),
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            if let Some((model_path, model_doc)) = state
+                .resolver
+                .resolve(&view.referenced_document, drawing_path.parent())
+            {
+                let cfg_name = if view.referenced_configuration.is_empty() {
+                    default_config_name(&model_doc)
+                } else {
+                    view.referenced_configuration.clone()
+                };
+                let child = build_node(
+                    &model_path,
+                    &model_doc,
+                    &cfg_name,
+                    Some(view.referenced_document.clone()),
+                    state,
+                    1,
+                )?;
+                root.children.push(child);
+            } else {
+                root.children.push(missing_drawing_model_node(
+                    &view.referenced_document,
+                    &view.referenced_configuration,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn missing_drawing_model_node(win_path: &str, cfg_name: &str) -> BomNode {
+    let name = extract_filename(win_path).unwrap_or(win_path).to_owned();
+    BomNode {
+        name,
+        number: String::new(),
+        kind: "MISSING".to_owned(),
+        doc_type: DocumentType::Part,
+        configuration: cfg_name.to_owned(),
+        source_path: None,
+        windows_path: Some(win_path.to_owned()),
+        quantity: 1,
+        count: 1,
+        dim1: None,
+        dim2: None,
+        material_number: None,
+        is_cutlist_item: false,
+        is_part_in_part: false,
+        is_synthesized: false,
+        is_missing: true,
+        fields: BTreeMap::new(),
+        diagnostics: vec![BomDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: "missing_reference".to_owned(),
+            message: format!("referenced drawing model '{win_path}' not found"),
+        }],
+        children: Vec::new(),
+    }
 }
 
 fn resolve_root_model(
@@ -63,11 +205,23 @@ fn resolve_root_model(
     match entry_doc.doc_type {
         DocumentType::Drawing => resolve_drawing_root(entry_path, entry_doc, resolver),
         DocumentType::Assembly => {
-            let cfg_name = default_config_name(entry_doc);
+            let cfg_name = config
+                .configuration_name
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_config_name(entry_doc));
             Ok((entry_path.to_path_buf(), entry_doc.clone(), cfg_name))
         }
         DocumentType::Part => {
-            let cfg_name = resolve_part_config(entry_path, entry_doc, config)?;
+            let cfg_name = if let Some(explicit) = config
+                .configuration_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                explicit.to_owned()
+            } else {
+                resolve_part_config(entry_path, entry_doc, config)?
+            };
             Ok((entry_path.to_path_buf(), entry_doc.clone(), cfg_name))
         }
     }
@@ -147,9 +301,8 @@ fn build_node(
     doc_path: &Path,
     doc: &Document,
     config_name: &str,
-    config: &BomConfig,
-    resolver: &mut dyn DocumentResolver,
-    visited: &mut BTreeSet<String>,
+    windows_path: Option<String>,
+    state: &mut BuildState<'_>,
     depth: usize,
 ) -> Result<BomNode> {
     let cfg = find_configuration(doc, config_name)
@@ -161,7 +314,7 @@ fn build_node(
     for (k, v) in &cfg.properties {
         merged_props.insert(k.clone(), v.clone());
     }
-    let fields = map_properties(&merged_props, config);
+    let fields = map_properties(&merged_props, state.config);
     let default_kind = default_kind_for(doc.doc_type);
     let kind = fields
         .get("kind")
@@ -176,6 +329,7 @@ fn build_node(
         doc_type: doc.doc_type,
         configuration: cfg.name.clone(),
         source_path: Some(doc_path.display().to_string()),
+        windows_path,
         quantity: 1,
         count: 1,
         dim1: parse_dim(fields.get("dim1")),
@@ -193,21 +347,21 @@ fn build_node(
         children: Vec::new(),
     };
 
-    if apply_kind_pre_rules(&mut node, config) {
+    if apply_kind_pre_rules(&mut node, state.config) {
         return Ok(node);
     }
 
-    if config.max_depth.is_none_or(|limit| depth < limit) {
+    if state.config.max_depth.is_none_or(|limit| depth < limit) {
         let visit_key = format!("{}::{}", doc_path.display(), cfg.name).to_ascii_lowercase();
-        if visited.insert(visit_key.clone()) {
-            populate_children(doc_path, &cfg, &mut node, config, resolver, visited, depth)?;
-            visited.remove(&visit_key);
-        } else if config.structure_validations.detect_circular {
+        if state.visited.insert(visit_key.clone()) {
+            populate_children(doc_path, &cfg, &mut node, state, depth)?;
+            state.visited.remove(&visit_key);
+        } else if state.config.structure_validations.detect_circular {
             record_circular_diagnostic(&mut node, doc_path, &cfg.name);
         }
     }
 
-    if let Some(rule) = config.kind_rule(&node.kind)
+    if let Some(rule) = state.config.kind_rule(&node.kind)
         && let Some(mat_kind) = &rule.synthesize_material_child
     {
         attach_material_child(&mut node, mat_kind);
@@ -220,30 +374,22 @@ fn populate_children(
     parent_path: &Path,
     cfg: &Configuration,
     parent_node: &mut BomNode,
-    config: &BomConfig,
-    resolver: &mut dyn DocumentResolver,
-    visited: &mut BTreeSet<String>,
+    state: &mut BuildState<'_>,
     depth: usize,
 ) -> Result<()> {
     for comp in &cfg.components {
-        if should_exclude_component(comp, config) {
+        if should_exclude_component(comp, state.config) {
             continue;
         }
-        process_assembly_component(
-            parent_path,
-            comp,
-            parent_node,
-            config,
-            resolver,
-            visited,
-            depth,
-        )?;
+        process_assembly_component(parent_path, comp, parent_node, state, depth)?;
     }
-    for item in &cfg.cut_list {
-        if config.filter.exclude_zero_count_cutlist && item.quantity <= 0 {
-            continue;
+    if state.config.expand_cut_lists {
+        for item in &cfg.cut_list {
+            if state.config.filter.exclude_zero_count_cutlist && item.quantity <= 0 {
+                continue;
+            }
+            process_cutlist_item(item, parent_node, state.config);
         }
-        process_cutlist_item(item, parent_node, config);
     }
     Ok(())
 }
@@ -252,15 +398,14 @@ fn process_assembly_component(
     parent_path: &Path,
     comp: &Component,
     parent_node: &mut BomNode,
-    config: &BomConfig,
-    resolver: &mut dyn DocumentResolver,
-    visited: &mut BTreeSet<String>,
+    state: &mut BuildState<'_>,
     depth: usize,
 ) -> Result<()> {
     if comp.path.is_empty() {
         return Ok(());
     }
-    let Some((child_path, child_doc)) = resolver.resolve(&comp.path, parent_path.parent()) else {
+    let Some((child_path, child_doc)) = state.resolver.resolve(&comp.path, parent_path.parent())
+    else {
         parent_node.children.push(missing_component_node(comp));
         return Ok(());
     };
@@ -273,25 +418,58 @@ fn process_assembly_component(
         &child_path,
         &child_doc,
         &child_cfg,
-        config,
-        resolver,
-        visited,
+        Some(comp.path.clone()),
+        state,
         depth.saturating_add(1),
     )?;
-    if config.is_excluded_kind(&child_node.kind) {
+    if state.config.is_excluded_kind(&child_node.kind) {
         return Ok(());
     }
-    if !child_node.number.is_empty()
-        && let Some(existing) = parent_node
-            .children
-            .iter_mut()
-            .find(|c| !c.is_cutlist_item && c.number == child_node.number)
+    if let Some(existing) =
+        find_matching_child(&mut parent_node.children, &child_node, state.config)
     {
         existing.quantity = existing.quantity.saturating_add(1);
     } else {
         parent_node.children.push(child_node);
     }
     Ok(())
+}
+
+fn find_matching_child<'a>(
+    children: &'a mut [BomNode],
+    candidate: &BomNode,
+    config: &BomConfig,
+) -> Option<&'a mut BomNode> {
+    match config.aggregation_mode {
+        AggregationMode::ByNumber => {
+            if candidate.number.is_empty() {
+                return None;
+            }
+            children
+                .iter_mut()
+                .find(|c| !c.is_cutlist_item && c.number == candidate.number)
+        }
+        AggregationMode::ByPathAndConfig => {
+            let cand_key = candidate
+                .source_path
+                .as_deref()
+                .or(candidate.windows_path.as_deref())
+                .unwrap_or(&candidate.name);
+            children.iter_mut().find(|c| {
+                if c.is_cutlist_item {
+                    return false;
+                }
+                let key = c
+                    .source_path
+                    .as_deref()
+                    .or(c.windows_path.as_deref())
+                    .unwrap_or(&c.name);
+                key.eq_ignore_ascii_case(cand_key)
+                    && c.configuration
+                        .eq_ignore_ascii_case(&candidate.configuration)
+            })
+        }
+    }
 }
 
 fn process_cutlist_item(item: &CutListItem, parent_node: &mut BomNode, config: &BomConfig) {
@@ -340,6 +518,7 @@ fn process_cutlist_item(item: &CutListItem, parent_node: &mut BomNode, config: &
         doc_type: DocumentType::Part,
         configuration: String::new(),
         source_path: None,
+        windows_path: None,
         quantity,
         count,
         dim1,
@@ -372,6 +551,7 @@ fn attach_material_child(parent: &mut BomNode, mat_kind: &str) {
         doc_type: DocumentType::Part,
         configuration: String::new(),
         source_path: None,
+        windows_path: None,
         quantity: 1,
         count: 1,
         dim1: mat_dim1,
@@ -388,9 +568,8 @@ fn attach_material_child(parent: &mut BomNode, mat_kind: &str) {
 }
 
 fn missing_component_node(comp: &Component) -> BomNode {
-    let name = extract_filename(&comp.path)
-        .unwrap_or(&comp.name)
-        .to_owned();
+    let raw_name = extract_filename(&comp.path).unwrap_or(&comp.name);
+    let name = strip_instance_suffix(raw_name).to_owned();
     let doc_type = if name.to_ascii_lowercase().ends_with(".sldasm") {
         DocumentType::Assembly
     } else {
@@ -402,7 +581,8 @@ fn missing_component_node(comp: &Component) -> BomNode {
         kind: "MISSING".to_owned(),
         doc_type,
         configuration: comp.configuration_name.clone(),
-        source_path: Some(comp.path.clone()),
+        source_path: None,
+        windows_path: Some(comp.path.clone()),
         quantity: 1,
         count: 1,
         dim1: None,
@@ -506,6 +686,21 @@ fn normalize_derived_config(name: &str) -> String {
     match name.find('<') {
         Some(idx) => name.get(..idx).unwrap_or(name).trim().to_owned(),
         None => name.trim().to_owned(),
+    }
+}
+
+fn strip_instance_suffix(name: &str) -> &str {
+    let Some(dash) = name.rfind('-') else {
+        return name;
+    };
+    if dash == 0 {
+        return name;
+    }
+    let suffix = name.get(dash.saturating_add(1)..).unwrap_or("");
+    if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+        name.get(..dash).unwrap_or(name)
+    } else {
+        name
     }
 }
 

@@ -161,12 +161,53 @@ const fn default_error_severity() -> DiagnosticSeverity {
     DiagnosticSeverity::Error
 }
 
+/// Prefix replacement rule for mapping Windows SolidWorks paths to host paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathSubstitution {
+    /// Windows path prefix to match (case-insensitive, `\` or `/`).
+    pub windows_prefix: String,
+    /// Host-filesystem replacement prefix.
+    pub local_prefix: String,
+}
+
+/// Strategy used to aggregate identical assembly component instances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AggregationMode {
+    /// Group instances with identical mapped `number` (ERP mode).
+    #[default]
+    ByNumber,
+    /// Group instances by `(resolved_path | windows_path, configuration)` (`libopenbom` mode).
+    ByPathAndConfig,
+}
+
+/// Strategy used when the BOM entry point is a `.SLDDRW` drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrawingMode {
+    /// Require a single unique model/configuration on the active sheet (standard single-model mode).
+    #[default]
+    SingleModel,
+    /// Collect all unique `(model, configuration)` pairs across all sheets under a drawing root.
+    MultiModel,
+}
+
 /// Top-level TOML configuration for BOM generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BomConfig {
     /// Optional maximum recursion depth (`0` = root only, `1` = direct children, `None` = unlimited).
     pub max_depth: Option<usize>,
+    /// Optional explicit root configuration name override.
+    pub configuration_name: Option<String>,
+    /// Whether weldment cut-list items are expanded as child nodes (default: `true`).
+    pub expand_cut_lists: bool,
+    /// Component instance aggregation strategy.
+    pub aggregation_mode: AggregationMode,
+    /// Entry-point handling strategy for `.SLDDRW` drawing files.
+    pub drawing_mode: DrawingMode,
+    /// Ordered Windows-to-host path prefix substitution rules.
+    pub path_substitutions: Vec<PathSubstitution>,
     /// Known component kinds and transformation/validation rules.
     pub known_kinds: Vec<KindRule>,
     /// Configuration enforcement rules by kind.
@@ -213,6 +254,11 @@ impl BomConfig {
     pub fn default_erp() -> Self {
         Self {
             max_depth: None,
+            configuration_name: None,
+            expand_cut_lists: true,
+            aggregation_mode: AggregationMode::ByNumber,
+            drawing_mode: DrawingMode::SingleModel,
+            path_substitutions: Vec::new(),
             known_kinds: default_known_kinds(),
             enforce_configuration_for_kind: vec![ConfigEnforcement {
                 kind: "SC".to_owned(),

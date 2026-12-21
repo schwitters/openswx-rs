@@ -288,6 +288,8 @@ pub(crate) fn run_bom(
     rules_path: Option<&Path>,
     search_dirs: &[PathBuf],
     max_depth: Option<usize>,
+    config_name: Option<&str>,
+    no_cutlists: bool,
     json: bool,
 ) -> Result<String, String> {
     let mut config = match rules_path {
@@ -297,7 +299,16 @@ pub(crate) fn run_bom(
     if max_depth.is_some() {
         config.max_depth = max_depth;
     }
-    let mut resolver = FileSystemResolver::new(search_dirs.to_vec());
+    if let Some(name) = config_name {
+        config.configuration_name = Some(name.to_owned());
+    }
+    if no_cutlists {
+        config.expand_cut_lists = false;
+    }
+    let mut resolver = FileSystemResolver::with_substitutions(
+        search_dirs.to_vec(),
+        config.path_substitutions.clone(),
+    );
     let result = build_bom(file, &config, &mut resolver).map_err(|e| e.to_string())?;
     if json {
         return serde_json::to_string_pretty(&result).map_err(|e| e.to_string());

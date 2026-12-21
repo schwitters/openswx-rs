@@ -14,10 +14,10 @@ pub mod model;
 pub mod resolver;
 pub(crate) mod validator;
 
-pub use builder::build_bom;
+pub use builder::{build_bom, build_bom_with_callback};
 pub use config::{
-    BomConfig, ConfigEnforcement, FilterConfig, KindRule, PropertyMapping,
-    StructureValidationConfig, ValidationRuleConfig,
+    AggregationMode, BomConfig, ConfigEnforcement, DrawingMode, FilterConfig, KindRule,
+    PathSubstitution, PropertyMapping, StructureValidationConfig, ValidationRuleConfig,
 };
 pub use error::{BomError, Result};
 pub use model::{BomDiagnostic, BomNode, BomResult, DiagnosticSeverity, format_bom_tree};

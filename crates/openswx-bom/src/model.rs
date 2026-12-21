@@ -41,6 +41,8 @@ pub struct BomNode {
     pub configuration: String,
     /// Resolved host path of the source document, when available.
     pub source_path: Option<String>,
+    /// Original Windows path as stored inside SolidWorks, when available.
+    pub windows_path: Option<String>,
     /// Aggregated piece quantity (for assemblies and part-in-part items).
     pub quantity: u64,
     /// Aggregated cut-list / material count.

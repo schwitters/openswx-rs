@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use openswx::{Document, SwxDocument};
 
+use crate::config::PathSubstitution;
+
 /// Abstraction for resolving referenced SolidWorks documents by path.
 pub trait DocumentResolver {
     /// Resolves `reference_path` (which may be a Windows path stored inside a
@@ -18,10 +20,11 @@ pub trait DocumentResolver {
     ) -> Option<(PathBuf, Document)>;
 }
 
-/// Filesystem-backed [`DocumentResolver`] with in-memory document caching.
+/// Filesystem-backed [`DocumentResolver`] with prefix substitutions and caching.
 #[derive(Debug, Default)]
 pub struct FileSystemResolver {
     search_dirs: Vec<PathBuf>,
+    substitutions: Vec<PathSubstitution>,
     cache: BTreeMap<PathBuf, Document>,
 }
 
@@ -31,6 +34,20 @@ impl FileSystemResolver {
     pub fn new(search_dirs: Vec<PathBuf>) -> Self {
         Self {
             search_dirs,
+            substitutions: Vec::new(),
+            cache: BTreeMap::new(),
+        }
+    }
+
+    /// Creates a resolver with both prefix substitution rules and fallback search directories.
+    #[must_use]
+    pub fn with_substitutions(
+        search_dirs: Vec<PathBuf>,
+        substitutions: Vec<PathSubstitution>,
+    ) -> Self {
+        Self {
+            search_dirs,
+            substitutions,
             cache: BTreeMap::new(),
         }
     }
@@ -51,6 +68,9 @@ impl FileSystemResolver {
         if direct.is_file() {
             return Some(direct.to_path_buf());
         }
+        if let Some(found) = apply_substitutions(reference_path, &self.substitutions) {
+            return Some(found);
+        }
         let file_name = extract_filename(reference_path)?;
         if let Some(dir) = parent_dir
             && let Some(found) = find_in_dir_ci(dir, file_name)
@@ -64,6 +84,62 @@ impl FileSystemResolver {
         }
         None
     }
+}
+
+fn apply_substitutions(reference_path: &str, rules: &[PathSubstitution]) -> Option<PathBuf> {
+    let norm_ref = reference_path.replace('\\', "/");
+    let lower_ref = norm_ref.to_ascii_lowercase();
+    for rule in rules {
+        let norm_prefix = rule.windows_prefix.replace('\\', "/");
+        let lower_prefix = norm_prefix.to_ascii_lowercase();
+        let trimmed_prefix = lower_prefix.trim_end_matches('/');
+        if trimmed_prefix.is_empty() || !lower_ref.starts_with(trimmed_prefix) {
+            continue;
+        }
+        let rest = norm_ref
+            .get(trimmed_prefix.len()..)
+            .unwrap_or("")
+            .trim_start_matches('/');
+        let candidate = Path::new(&rule.local_prefix).join(rest);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if let Some(ci) = resolve_case_insensitive(&candidate) {
+            return Some(ci);
+        }
+    }
+    None
+}
+
+fn resolve_case_insensitive(path: &Path) -> Option<PathBuf> {
+    let mut current = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir => current.push("/"),
+            std::path::Component::Prefix(p) => current.push(p.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => current.push(".."),
+            std::path::Component::Normal(seg) => {
+                let exact = current.join(seg);
+                if exact.exists() {
+                    current = exact;
+                    continue;
+                }
+                let target = seg.to_str()?;
+                let matched = std::fs::read_dir(&current)
+                    .ok()?
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case(target))
+                    })?;
+                current = matched;
+            }
+        }
+    }
+    current.is_file().then_some(current)
 }
 
 impl DocumentResolver for FileSystemResolver {

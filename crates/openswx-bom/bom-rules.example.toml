@@ -1,5 +1,17 @@
 # Example TOML BOM generation & validation rules for `openswx-bom` / `openswx bom --rules`
 
+# Optional global behavior settings:
+# max_depth = 3
+# configuration_name = "Default"
+expand_cut_lists = true
+aggregation_mode = "by_number"     # "by_number" or "by_path_and_config"
+drawing_mode = "single_model"      # "single_model" or "multi_model"
+
+# Optional Windows -> host path prefix substitutions (evaluated before search_dirs):
+# [[path_substitutions]]
+# windows_prefix = 'C:\Company\Parts\'
+# local_prefix = "/mnt/nas/parts/"
+
 [structure_validations]
 allow_empty = false
 require_root_number = true
