@@ -32,6 +32,17 @@ struct ReferencesDump {
     header_references: Vec<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct ConfigSummary {
+    index: i32,
+    name: String,
+    derived_from_index: Option<i32>,
+    property_count: usize,
+    cutlist_count: usize,
+    component_count: usize,
+    has_mass_properties: bool,
+}
+
 /// Opens `file` and returns its complete metadata serialized as JSON.
 pub(crate) fn run_dump(file: &Path, compact: bool) -> Result<String, String> {
     let swx = SwxDocument::open(file).map_err(|e| e.to_string())?;
@@ -234,6 +245,40 @@ pub(crate) fn run_cutlist_remove(
         "Removed cut-list property '{prop_name}' from '{item_name}' in {}",
         target.display()
     ))
+}
+
+/// Lists configurations in a SolidWorks part or assembly.
+pub(crate) fn run_configs_list(file: &Path, json: bool) -> Result<String, String> {
+    let swx = SwxDocument::open(file).map_err(|e| e.to_string())?;
+    let summaries: Vec<ConfigSummary> = swx
+        .configurations()
+        .iter()
+        .map(|c| ConfigSummary {
+            index: c.index,
+            name: c.name.clone(),
+            derived_from_index: c.derived_from_index,
+            property_count: c.properties.len(),
+            cutlist_count: c.cut_list.len(),
+            component_count: c.components.len(),
+            has_mass_properties: c.mass_properties.is_some(),
+        })
+        .collect();
+    if json {
+        return serde_json::to_string_pretty(&summaries).map_err(|e| e.to_string());
+    }
+    let lines: Vec<String> = summaries
+        .iter()
+        .map(|s| {
+            let parent = s
+                .derived_from_index
+                .map_or_else(String::new, |p| format!(", derived_from={p}"));
+            format!(
+                "[{}] {} (props={}, cutlist={}, components={}{parent})",
+                s.index, s.name, s.property_count, s.cutlist_count, s.component_count
+            )
+        })
+        .collect();
+    Ok(lines.join("\n"))
 }
 
 fn select_properties(

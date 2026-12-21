@@ -10,8 +10,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::commands::{
-    PropertyTypeArg, run_cutlist_list, run_cutlist_remove, run_cutlist_set, run_dump,
-    run_props_list, run_props_remove, run_props_set, run_refs_list, run_refs_replace,
+    PropertyTypeArg, run_configs_list, run_cutlist_list, run_cutlist_remove, run_cutlist_set,
+    run_dump, run_props_list, run_props_remove, run_props_set, run_refs_list, run_refs_replace,
 };
 
 #[derive(Debug, Parser)]
@@ -49,6 +49,11 @@ enum Command {
     Cutlist {
         #[command(subcommand)]
         action: CutlistAction,
+    },
+    /// Inspect document configurations.
+    Configs {
+        #[command(subcommand)]
+        action: ConfigsAction,
     },
 }
 
@@ -175,6 +180,18 @@ enum CutlistAction {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ConfigsAction {
+    /// List all configurations in a SolidWorks part or assembly.
+    List {
+        /// Path to the SolidWorks file.
+        file: PathBuf,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliPropType {
     Text,
@@ -234,6 +251,9 @@ fn dispatch(cli: Cli) -> Result<String, String> {
             } => run_refs_replace(&file, &old_path, &new_path, output.as_deref(), json),
         },
         Command::Cutlist { action } => dispatch_cutlist(action),
+        Command::Configs { action } => match action {
+            ConfigsAction::List { file, json } => run_configs_list(&file, json),
+        },
     }
 }
 
@@ -330,6 +350,15 @@ mod tests {
             cli.command,
             Command::Refs {
                 action: RefsAction::Replace { json: true, .. }
+            }
+        ));
+
+        let cli =
+            Cli::try_parse_from(["openswx", "configs", "list", "part.SLDPRT", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Configs {
+                action: ConfigsAction::List { json: true, .. }
             }
         ));
     }

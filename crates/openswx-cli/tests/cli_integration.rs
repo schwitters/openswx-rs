@@ -153,6 +153,19 @@ fn cli_dump_props_and_refs_end_to_end() {
         json["configurations"][0]["components"][0]["path"],
         r"D:\Vault\Pin_V2.SLDPRT"
     );
+
+    let cfgs = Command::new(openswx_bin())
+        .args(["configs", "list"])
+        .arg(&out_path)
+        .args(["--json"])
+        .output()
+        .expect("run configs list");
+    assert!(cfgs.status.success());
+    let cfgs_json: serde_json::Value =
+        serde_json::from_slice(&cfgs.stdout).expect("parse configs json");
+    assert_eq!(cfgs_json[0]["index"], 0);
+    assert_eq!(cfgs_json[0]["name"], "Default");
+    assert_eq!(cfgs_json[0]["component_count"], 1);
 }
 
 #[test]
