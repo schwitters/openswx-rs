@@ -1,0 +1,15 @@
+[package]
+name = "openswx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust reader for SolidWorks (2015+) document metadata, container streams, and drawing geometry."
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+roxmltree = "0.21"
+thiserror = "2.0"

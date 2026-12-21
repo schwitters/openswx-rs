@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/openswx"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+# Documentation
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+missing_safety_doc = "warn"
+# Panics
+unwrap_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+# Numerics and indexing
+as_conversions = "warn"
+arithmetic_side_effects = "warn"
+indexing_slicing = "warn"
+# Errors, locks, unsafe
+let_underscore_must_use = "warn"
+await_holding_lock = "warn"
+undocumented_unsafe_blocks = "warn"
+# Style
+too_many_lines = "warn"
+wildcard_enum_match_arm = "warn"
+fn_params_excessive_bools = "warn"
+
+[profile.release]
+panic = "unwind"

@@ -1,0 +1,12 @@
+//! Internal parsers and low-level binary/XML readers.
+
+pub(crate) mod byte_reader;
+pub(crate) mod cmgrhdr_reader;
+pub(crate) mod decompressor;
+pub(crate) mod modern_parser;
+pub(crate) mod ole2_parser;
+pub(crate) mod reference_reader;
+pub(crate) mod rol_codec;
+pub(crate) mod sheet_name_reader;
+pub(crate) mod stream_store;
+pub(crate) mod xml_readers;
