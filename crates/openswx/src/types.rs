@@ -14,6 +14,55 @@ pub const IDENTITY_TRANSFORM: [f64; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
 
+/// Linear length unit configured in the SolidWorks document (`swLengthUnit_e`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LengthUnit {
+    /// Millimetres (`mm`, code 0).
+    Millimetres,
+    /// Centimetres (`cm`, code 1).
+    Centimetres,
+    /// Metres (`m`, code 2).
+    Metres,
+    /// Inches (`in`, code 3).
+    Inches,
+    /// Feet (`ft`, code 4).
+    Feet,
+    /// Feet and inches (`ft-in`, code 5).
+    FeetAndInches,
+    /// Angstroms (code 6).
+    Angstroms,
+    /// Nanometres (`nm`, code 7).
+    Nanometres,
+    /// Micrometres (`um`, code 8).
+    Micrometres,
+    /// Mils (thousandths of an inch, code 9).
+    Mils,
+    /// Microinches (code 10).
+    Microinches,
+    /// Unrecognised raw SolidWorks unit code.
+    Unknown(i32),
+}
+
+/// Cached model bounding sphere / envelope extracted from `moBBoxCenterData_c` (in metres).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BoundingEnvelope {
+    /// Centre point `[x, y, z]` in metres.
+    pub center: [f64; 3],
+    /// Enclosing radius in metres.
+    pub radius: f64,
+}
+
+/// An embedded virtual component stored inside an assembly document.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VirtualComponent {
+    /// Virtual component name.
+    pub name: String,
+    /// Stream path prefix or virtual path reference inside the assembly container.
+    pub stream_prefix: String,
+    /// Inferred document type of the virtual component.
+    pub doc_type: DocumentType,
+}
+
 /// Type of a SolidWorks document, inferred from the file extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DocumentType {
@@ -78,6 +127,8 @@ pub struct Component {
     pub is_hidden: bool,
     /// Whether the component is excluded from the bill of materials.
     pub exclude_from_bom: bool,
+    /// Whether this component is an embedded virtual component.
+    pub is_virtual: bool,
     /// Column-major 4x4 homogeneous transform placing this instance within the
     /// parent assembly's coordinate system (translation in metres).
     pub transform: [f64; 16],
@@ -93,6 +144,7 @@ impl Default for Component {
             is_suppressed: false,
             is_hidden: false,
             exclude_from_bom: false,
+            is_virtual: false,
             transform: IDENTITY_TRANSFORM,
         }
     }
@@ -152,8 +204,16 @@ pub struct Document {
     pub global_properties: BTreeMap<String, String>,
     /// Raw PNG bytes of the document-level preview thumbnail.
     pub preview_png: Vec<u8>,
+    /// Raw BMP/DIB bytes of the document-level preview thumbnail (if stored).
+    pub preview_bmp: Vec<u8>,
+    /// Linear length unit configured in the document, when determinable.
+    pub length_unit: Option<LengthUnit>,
+    /// Cached model bounding envelope in metres, when present.
+    pub bounding_envelope: Option<BoundingEnvelope>,
     /// Configurations ordered by ascending `Config-N` index.
     pub configurations: Vec<Configuration>,
+    /// Embedded virtual components discovered in an assembly document.
+    pub virtual_components: Vec<VirtualComponent>,
     /// Drawing sheets in order of appearance.
     pub sheets: Vec<Sheet>,
     /// Historical and current document paths from `SwDocMgrTempStorage/ReplaceRef`.

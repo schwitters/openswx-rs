@@ -1,0 +1,287 @@
+//! DocumentManager-style editor for modifying modern SolidWorks (2015+) files in place.
+//!
+//! [`SwxEditor`] loads a modern SolidWorks container, allows updating or removing
+//! global and configuration-specific custom properties, replacing external document
+//! references, or replacing arbitrary streams, and rewrites the file preserving
+//! its original outer header and container signature tokens.
+
+use std::path::Path;
+
+use crate::error::{Error, Result};
+use crate::internal::modern_writer::ModernEnvelope;
+use crate::internal::property_writer::{remove_property_xml, upsert_property_xml};
+use crate::internal::reference_writer::{
+    replace_compinstancetree_path, replace_keywords_path, replace_utf16_binary_path,
+};
+
+pub use crate::internal::property_writer::PropertyValue;
+pub use crate::internal::reference_writer::ReferenceReplacementReport;
+
+/// Editable SolidWorks 2015+ document container.
+#[derive(Debug, Clone)]
+pub struct SwxEditor {
+    envelope: ModernEnvelope,
+}
+
+impl SwxEditor {
+    /// Opens a SolidWorks 2015+ file from disk for editing.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`] if reading fails, [`Error::UnsupportedFormat`] for
+    /// non-modern containers (e.g. OLE2/CFB or ZIP/OPC), or [`Error::InvalidFormat`]
+    /// if the container cannot be parsed.
+    pub fn open(path: &Path) -> Result<Self> {
+        let data = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_bytes(&data)
+    }
+
+    /// Loads a SolidWorks 2015+ container from raw bytes for editing.
+    ///
+    /// # Errors
+    /// Returns [`Error::UnsupportedFormat`] for non-modern containers or
+    /// [`Error::InvalidFormat`] if the buffer is corrupt.
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        Ok(Self {
+            envelope: ModernEnvelope::from_bytes(data)?,
+        })
+    }
+
+    /// Sets or inserts a file-level custom property in `docProps/custom.xml`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] if `name` is empty.
+    pub fn set_global_property(
+        &mut self,
+        name: &str,
+        value: impl Into<PropertyValue>,
+    ) -> Result<()> {
+        let existing = self.envelope.stream("docProps/custom.xml");
+        let updated = upsert_property_xml(existing, false, name, &value.into())?;
+        self.envelope.set_stream("docProps/custom.xml", updated)
+    }
+
+    /// Removes a file-level custom property from `docProps/custom.xml`.
+    ///
+    /// Returns `Ok(true)` if the property existed and was removed, or `Ok(false)` if absent.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] if updating the stream fails.
+    pub fn remove_global_property(&mut self, name: &str) -> Result<bool> {
+        let Some(existing) = self.envelope.stream("docProps/custom.xml") else {
+            return Ok(false);
+        };
+        let Some(updated) = remove_property_xml(existing, false, name) else {
+            return Ok(false);
+        };
+        self.envelope.set_stream("docProps/custom.xml", updated)?;
+        Ok(true)
+    }
+
+    /// Sets or inserts a configuration-specific custom property in
+    /// `docProps/Config-<config_index>-Properties.xml`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] if `config_index < 0` or `name` is empty.
+    pub fn set_configuration_property(
+        &mut self,
+        config_index: i32,
+        name: &str,
+        value: impl Into<PropertyValue>,
+    ) -> Result<()> {
+        if config_index < 0 {
+            return Err(Error::InvalidArgument {
+                reason: format!("configuration index must be non-negative, got {config_index}"),
+            });
+        }
+        let stream_name = format!("docProps/Config-{config_index}-Properties.xml");
+        let existing = self.envelope.stream(&stream_name);
+        let updated = upsert_property_xml(existing, true, name, &value.into())?;
+        self.envelope.set_stream(&stream_name, updated)
+    }
+
+    /// Removes a configuration-specific custom property from
+    /// `docProps/Config-<config_index>-Properties.xml`.
+    ///
+    /// Returns `Ok(true)` if the property existed and was removed, or `Ok(false)` if absent.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] if `config_index < 0`.
+    pub fn remove_configuration_property(&mut self, config_index: i32, name: &str) -> Result<bool> {
+        if config_index < 0 {
+            return Err(Error::InvalidArgument {
+                reason: format!("configuration index must be non-negative, got {config_index}"),
+            });
+        }
+        let stream_name = format!("docProps/Config-{config_index}-Properties.xml");
+        let Some(existing) = self.envelope.stream(&stream_name) else {
+            return Ok(false);
+        };
+        let Some(updated) = remove_property_xml(existing, true, name) else {
+            return Ok(false);
+        };
+        self.envelope.set_stream(&stream_name, updated)?;
+        Ok(true)
+    }
+
+    /// Replaces external document references matching `old_path` (ASCII case-insensitively)
+    /// with `new_path` across `COMPINSTANCETREE`, `KeyWords`, `ReplaceRef`, and `Header2`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] if `old_path` or `new_path` is empty.
+    pub fn replace_external_reference(
+        &mut self,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<ReferenceReplacementReport> {
+        if old_path.is_empty() || new_path.is_empty() {
+            return Err(Error::InvalidArgument {
+                reason: "reference paths must not be empty".to_owned(),
+            });
+        }
+        let mut report = ReferenceReplacementReport::default();
+
+        if let Some(bytes) = self.envelope.stream("swXmlContents/COMPINSTANCETREE") {
+            let (patched, hits) = replace_compinstancetree_path(bytes, old_path, new_path);
+            if hits > 0 {
+                self.envelope
+                    .set_stream("swXmlContents/COMPINSTANCETREE", patched)?;
+                report.compinstancetree_hits = hits;
+            }
+        }
+        if let Some(bytes) = self.envelope.stream("swXmlContents/KeyWords") {
+            let (patched, hits) = replace_keywords_path(bytes, old_path, new_path);
+            if hits > 0 {
+                self.envelope
+                    .set_stream("swXmlContents/KeyWords", patched)?;
+                report.keywords_hits = hits;
+            }
+        }
+        if let Some(bytes) = self.envelope.stream("SwDocMgrTempStorage/ReplaceRef") {
+            let (patched, hits) = replace_utf16_binary_path(bytes, old_path, new_path);
+            if hits > 0 {
+                self.envelope
+                    .set_stream("SwDocMgrTempStorage/ReplaceRef", patched)?;
+                report.replace_ref_hits = hits;
+            }
+        }
+        if let Some(bytes) = self.envelope.stream("Header2") {
+            let (patched, hits) = replace_utf16_binary_path(bytes, old_path, new_path);
+            if hits > 0 {
+                self.envelope.set_stream("Header2", patched)?;
+                report.header2_hits = hits;
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Returns the uncompressed bytes of stream `name`, if present.
+    #[must_use]
+    pub fn stream(&self, name: &str) -> Option<&[u8]> {
+        self.envelope.stream(name)
+    }
+
+    /// Lists all stream names in container order.
+    #[must_use]
+    pub fn stream_names(&self) -> Vec<&str> {
+        self.envelope.stream_names()
+    }
+
+    /// Replaces or inserts the raw uncompressed payload of stream `name`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] if `name` is not a valid printable ASCII stream name.
+    pub fn set_stream(&mut self, name: &str, payload: Vec<u8>) -> Result<()> {
+        self.envelope.set_stream(name, payload)
+    }
+
+    /// Removes stream `name`, returning `true` if it existed.
+    pub fn remove_stream(&mut self, name: &str) -> bool {
+        self.envelope.remove_stream(name)
+    }
+
+    /// Serializes the edited container back into a valid SolidWorks 2015+ byte stream.
+    ///
+    /// # Errors
+    /// Returns [`Error::ResourceLimit`] or [`Error::Decompression`] if serialization fails.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        self.envelope.to_bytes()
+    }
+
+    /// Writes the edited container to `path` on disk.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`] if writing fails or serialization errors from [`Self::to_bytes`].
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let bytes = self.to_bytes()?;
+        std::fs::write(path, bytes).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::SwxDocument;
+    use crate::types::DocumentType;
+
+    #[test]
+    fn editor_updates_properties_and_references_end_to_end() {
+        let mut env = ModernEnvelope::new_synthetic();
+        env.set_stream("_MO_VERSION_15000/Header", b"v15".to_vec())
+            .unwrap();
+        env.set_stream(
+            "swXmlContents/COMPINSTANCETREE",
+            br#"<swSolidWorks>
+  <swHeader>
+    <swFile id="0" swPath="C:\Assy\Top.SLDASM"/>
+    <swFile id="1" swPath="C:\Parts\Bolt.SLDPRT"/>
+  </swHeader>
+  <swModelList>
+    <swModel id="m0" swFileRef="0" swConfigurationId="0" swConfigurationName="Default">
+      <swReference swName="Bolt-1" swModelRef="m1" swSuppressed="NO" swHidden="NO" swExcludeFromBOM="NO"/>
+    </swModel>
+    <swModel id="m1" swFileRef="1" swConfigurationId="0" swConfigurationName="Default"/>
+  </swModelList>
+</swSolidWorks>"#
+                .to_vec(),
+        )
+        .unwrap();
+
+        let original_bytes = env.to_bytes().unwrap();
+        let mut editor = SwxEditor::from_bytes(&original_bytes).unwrap();
+        editor.set_global_property("Author", "Alice").unwrap();
+        editor
+            .set_configuration_property(0, "PartNumber", "PN-100")
+            .unwrap();
+        let report = editor
+            .replace_external_reference(r"C:\Parts\Bolt.SLDPRT", r"D:\Vault\Bolt_RevB.SLDPRT")
+            .unwrap();
+        assert_eq!(report.compinstancetree_hits, 1);
+        assert_eq!(report.total(), 1);
+
+        let saved = editor.to_bytes().unwrap();
+        let doc = SwxDocument::from_bytes(&saved, DocumentType::Assembly).unwrap();
+        assert_eq!(
+            doc.global_properties().get("Author").map(String::as_str),
+            Some("Alice")
+        );
+        assert_eq!(doc.configurations().len(), 1);
+        assert_eq!(
+            doc.configurations()[0]
+                .properties
+                .get("PartNumber")
+                .map(String::as_str),
+            Some("PN-100")
+        );
+        assert_eq!(
+            doc.configurations()[0].components[0].path,
+            r"D:\Vault\Bolt_RevB.SLDPRT"
+        );
+    }
+}

@@ -1,7 +1,7 @@
 //! Minimal OLE2 Compound Document (CFB) detector and parser for pre-2015 files.
 
-use crate::internal::byte_reader::{read_u16_le_at, read_u32_le_at};
-use crate::internal::decompressor::inflate_raw;
+use crate::internal::byte_reader::{read_u16_le_at, read_u32_le_at, read_u64_le_at};
+use crate::internal::decompressor::{inflate_raw, inflate_zlb};
 use crate::internal::stream_store::StreamMap;
 
 const OLE2_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
@@ -81,8 +81,8 @@ impl<'a> OleReader<'a> {
 
     fn sector_offset(&self, sector: u32) -> Option<usize> {
         let sec_idx = usize::try_from(sector).ok()?;
-        let byte_off = sec_idx.checked_mul(self.header.sector_size)?;
-        HEADER_SIZE.checked_add(byte_off)
+        let slot = sec_idx.checked_add(1)?;
+        slot.checked_mul(self.header.sector_size)
     }
 
     fn parse_header(&mut self) -> bool {
@@ -273,6 +273,11 @@ impl<'a> OleReader<'a> {
                     name.push(ch);
                 }
             }
+            let size = if self.header.sector_size >= 4096 {
+                read_u64_le_at(chunk, 120).unwrap_or(0)
+            } else {
+                u64::from(read_u32_le_at(chunk, 120).unwrap_or(0))
+            };
             self.dir.push(DirEntry {
                 name,
                 entry_type: chunk.get(66).copied().unwrap_or(TYPE_EMPTY),
@@ -280,7 +285,7 @@ impl<'a> OleReader<'a> {
                 right: read_u32_le_at(chunk, 72).unwrap_or(NO_ENTRY),
                 child: read_u32_le_at(chunk, 76).unwrap_or(NO_ENTRY),
                 start_sector: read_u32_le_at(chunk, 116).unwrap_or(END_OF_CHAIN),
-                size: u64::from(read_u32_le_at(chunk, 120).unwrap_or(0)),
+                size,
             });
         }
         !self.dir.is_empty()
@@ -337,10 +342,11 @@ impl<'a> OleReader<'a> {
         let next_depth = depth.saturating_add(1);
         self.traverse(node.left, parent_path, out, next_depth);
 
+        let clean_name = node.name.strip_prefix('\x05').unwrap_or(&node.name);
         let path = if parent_path.is_empty() {
-            node.name.clone()
+            clean_name.to_owned()
         } else {
-            format!("{parent_path}/{}", node.name)
+            format!("{parent_path}/{clean_name}")
         };
 
         let has_control = path.bytes().any(|b| b < 0x20);
@@ -353,6 +359,13 @@ impl<'a> OleReader<'a> {
                     if let Some(decompressed) = inflate_raw(&raw) {
                         out.entry(base_name.to_owned()).or_insert(decompressed);
                     }
+                } else if let Some(base_name) = path.strip_suffix("__ZLB")
+                    && !base_name.is_empty()
+                {
+                    if let Some(decompressed) = inflate_zlb(&raw) {
+                        out.entry(base_name.to_owned()).or_insert(decompressed);
+                    }
+                    out.entry(path).or_insert(raw);
                 } else {
                     out.entry(path).or_insert(raw);
                 }
@@ -374,7 +387,6 @@ impl<'a> OleReader<'a> {
 }
 
 /// Parses a legacy OLE2/CFB file and populates `streams`.
-#[allow(dead_code)]
 pub(crate) fn parse_ole2_format(data: &[u8], streams: &mut StreamMap) -> bool {
     let mut reader = OleReader::new(data);
     if !reader.init() {

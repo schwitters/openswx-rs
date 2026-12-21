@@ -5,16 +5,24 @@ use std::path::Path;
 
 use crate::error::{Error, Result};
 use crate::internal::cmgrhdr_reader::{CMgrHdr2Entry, parse_cmgrhdr2};
+use crate::internal::metadata_reader::{
+    discover_virtual_components, extract_bounding_envelope, extract_length_unit,
+    extract_preview_bmp,
+};
 use crate::internal::modern_parser::{is_modern_swx, is_zip_opc, parse_modern_format};
-use crate::internal::ole2_parser::is_ole2;
+use crate::internal::ole2_parser::{is_ole2, parse_ole2_format};
+use crate::internal::oleps_reader::{parse_oleps_summary_info, parse_oleps_user_defined};
 use crate::internal::reference_reader::extract_utf16_cad_references;
 use crate::internal::sheet_name_reader::parse_sheet_names;
 use crate::internal::stream_store::{StreamMap, get_stream};
 use crate::internal::xml_readers::{
     parse_components, parse_config_names, parse_core_xml, parse_cutlist_xml, parse_keywords_xml,
-    parse_mass_properties, parse_property_xml, parse_sw_information,
+    parse_mass_prop_string, parse_mass_properties, parse_property_xml, parse_sw_information,
 };
-use crate::types::{Configuration, Document, DocumentType, Sheet};
+use crate::types::{
+    BoundingEnvelope, Component, Configuration, Document, DocumentType, LengthUnit, Sheet,
+    VirtualComponent,
+};
 
 const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -61,20 +69,13 @@ impl SwxDocument {
         let mut doc = Document {
             doc_type,
             version: extract_version(&streams),
+            global_properties: extract_global_properties(&streams),
             preview_png: get_preview_png(&streams, "PreviewPNG"),
+            preview_bmp: extract_preview_bmp(&streams),
+            length_unit: extract_length_unit(&streams),
+            bounding_envelope: extract_bounding_envelope(&streams),
             ..Document::default()
         };
-
-        let custom_span = get_stream(&streams, "docProps/custom.xml");
-        if !custom_span.is_empty() {
-            doc.global_properties = parse_property_xml(custom_span);
-        }
-        let core_span = get_stream(&streams, "docProps/core.xml");
-        if !core_span.is_empty() {
-            for (k, v) in parse_core_xml(core_span) {
-                doc.global_properties.entry(k).or_insert(v);
-            }
-        }
 
         if doc.doc_type == DocumentType::Drawing {
             doc.sheets = build_sheets(&streams);
@@ -85,6 +86,14 @@ impl SwxDocument {
             doc.header_references = extract_utf16_cad_references(get_stream(&streams, "Header2"));
         } else {
             doc.configurations = build_all_configurations(&streams, doc.version, doc.doc_type);
+            if doc.doc_type == DocumentType::Assembly {
+                let all_comps: Vec<Component> = doc
+                    .configurations
+                    .iter()
+                    .flat_map(|c| c.components.iter().cloned())
+                    .collect();
+                doc.virtual_components = discover_virtual_components(&streams, &all_comps);
+            }
         }
 
         Ok(Self { doc })
@@ -137,13 +146,68 @@ impl SwxDocument {
     pub fn preview_png(&self) -> &[u8] {
         &self.doc.preview_png
     }
+
+    /// Returns the document-level preview BMP/DIB bytes (empty if absent).
+    #[must_use]
+    pub fn preview_bmp(&self) -> &[u8] {
+        &self.doc.preview_bmp
+    }
+
+    /// Returns the document's configured linear length unit, when determinable.
+    #[must_use]
+    pub const fn length_unit(&self) -> Option<LengthUnit> {
+        self.doc.length_unit
+    }
+
+    /// Returns the cached model bounding envelope in metres, when present.
+    #[must_use]
+    pub const fn bounding_envelope(&self) -> Option<BoundingEnvelope> {
+        self.doc.bounding_envelope
+    }
+
+    /// Returns embedded virtual components discovered in an assembly document.
+    #[must_use]
+    pub fn virtual_components(&self) -> &[VirtualComponent] {
+        &self.doc.virtual_components
+    }
+}
+
+fn extract_global_properties(streams: &StreamMap) -> BTreeMap<String, String> {
+    let mut props = BTreeMap::new();
+    let custom_span = get_stream(streams, "docProps/custom.xml");
+    if !custom_span.is_empty() {
+        props = parse_property_xml(custom_span);
+    }
+    let core_span = get_stream(streams, "docProps/core.xml");
+    if !core_span.is_empty() {
+        for (k, v) in parse_core_xml(core_span) {
+            props.entry(k).or_insert(v);
+        }
+    }
+    let doc_summary = get_stream(streams, "DocumentSummaryInformation");
+    if !doc_summary.is_empty() {
+        for (k, v) in parse_oleps_user_defined(doc_summary) {
+            props.entry(k).or_insert(v);
+        }
+    }
+    let summary = get_stream(streams, "SummaryInformation");
+    if !summary.is_empty() {
+        for (k, v) in parse_oleps_summary_info(summary) {
+            props.entry(k).or_insert(v);
+        }
+    }
+    props
 }
 
 fn parse_file_streams(data: &[u8]) -> Result<StreamMap> {
     if is_ole2(data) {
-        return Err(Error::UnsupportedFormat {
-            reason: "SolidWorks pre-2015 format (OLE2/CFB) is not supported. Resave the file with SolidWorks 2015 or later.".to_owned(),
-        });
+        let mut streams = StreamMap::new();
+        if !parse_ole2_format(data, &mut streams) {
+            return Err(Error::InvalidFormat {
+                reason: "failed to parse legacy OLE2/CFB SolidWorks container".to_owned(),
+            });
+        }
+        return Ok(streams);
     }
     if is_zip_opc(data) {
         return Err(Error::UnsupportedFormat {
@@ -220,7 +284,7 @@ fn get_preview_png(streams: &StreamMap, stream_name: &str) -> Vec<u8> {
 fn discover_config_indices(streams: &StreamMap) -> BTreeSet<i32> {
     let mut indices = BTreeSet::new();
     for name in streams.keys() {
-        for prefix in ["docProps/Config-", "Contents/Config-"] {
+        for prefix in ["docProps/Config-", "Contents/Config-", "Config-"] {
             let Some(rest) = name.strip_prefix(prefix) else {
                 continue;
             };
@@ -276,6 +340,56 @@ fn resolve_config_name(
     String::new()
 }
 
+fn load_configuration_properties(streams: &StreamMap, n: i32) -> BTreeMap<String, String> {
+    let mut props = {
+        let global_span = get_stream(streams, "docProps/custom.xml");
+        if !global_span.is_empty() {
+            parse_property_xml(global_span)
+        } else {
+            let doc_summary = get_stream(streams, "DocumentSummaryInformation");
+            if !doc_summary.is_empty() {
+                parse_oleps_user_defined(doc_summary)
+            } else {
+                BTreeMap::new()
+            }
+        }
+    };
+    let cfg_props_key = format!("docProps/Config-{n}-Properties.xml");
+    let cfg_props_span = get_stream(streams, &cfg_props_key);
+    if !cfg_props_span.is_empty() {
+        for (k, v) in parse_property_xml(cfg_props_span) {
+            props.insert(k, v);
+        }
+    } else {
+        let legacy_key = format!("Config-{n}-Properties");
+        let legacy_span = get_stream(streams, &legacy_key);
+        if !legacy_span.is_empty() {
+            for (k, v) in parse_oleps_user_defined(legacy_span) {
+                props.insert(k, v);
+            }
+        }
+    }
+    props
+}
+
+fn load_configuration_mass_properties(
+    streams: &StreamMap,
+    n: i32,
+) -> Option<crate::types::MassProperties> {
+    let sw_info_span = get_stream(streams, "docProps/ISolidWorksInformation.xml");
+    if !sw_info_span.is_empty() {
+        return parse_mass_properties(sw_info_span, n);
+    }
+    let legacy_info = get_stream(streams, "ISolidWorksInformation");
+    if !legacy_info.is_empty() {
+        let info_map = parse_oleps_user_defined(legacy_info);
+        if let Some(raw) = info_map.get(&format!("SW-MassProp-Config-{n}")) {
+            return parse_mass_prop_string(raw);
+        }
+    }
+    None
+}
+
 fn build_configuration(
     streams: &StreamMap,
     n: i32,
@@ -287,25 +401,10 @@ fn build_configuration(
         index: n,
         name: resolve_config_name(streams, n, compinstancetree_names, cmgrhdr2_entries),
         derived_from_index: cmgrhdr2_entries.get(&n).and_then(|e| e.parent_index),
+        properties: load_configuration_properties(streams, n),
+        mass_properties: load_configuration_mass_properties(streams, n),
         ..Configuration::default()
     };
-
-    let global_span = get_stream(streams, "docProps/custom.xml");
-    if !global_span.is_empty() {
-        cfg.properties = parse_property_xml(global_span);
-    }
-    let cfg_props_key = format!("docProps/Config-{n}-Properties.xml");
-    let cfg_props_span = get_stream(streams, &cfg_props_key);
-    if !cfg_props_span.is_empty() {
-        for (k, v) in parse_property_xml(cfg_props_span) {
-            cfg.properties.insert(k, v);
-        }
-    }
-
-    let sw_info_span = get_stream(streams, "docProps/ISolidWorksInformation.xml");
-    if !sw_info_span.is_empty() {
-        cfg.mass_properties = parse_mass_properties(sw_info_span, n);
-    }
 
     cfg.preview_png = get_preview_png(streams, &format!("Config-{n}-PreviewPNG"));
     if cfg.preview_png.is_empty() {
@@ -332,6 +431,7 @@ fn build_configuration(
         cfg.name.clone_from(name);
     }
 
+    let sw_info_span = get_stream(streams, "docProps/ISolidWorksInformation.xml");
     if cfg.name.is_empty() && n == 0 && !sw_info_span.is_empty() {
         let info = parse_sw_information(sw_info_span);
         if let Some(active) = info.get("SW-Configuration Name")
@@ -566,11 +666,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_ole2_and_zip_opc() {
+    fn rejects_zip_opc_and_corrupt_ole2() {
         let ole2 = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
         assert!(matches!(
             SwxDocument::from_bytes(&ole2, DocumentType::Part),
-            Err(Error::UnsupportedFormat { .. })
+            Err(Error::InvalidFormat { .. })
         ));
         let zip = [0x50, 0x4B, 0x03, 0x04, 0, 0, 0, 0];
         assert!(matches!(

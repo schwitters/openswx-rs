@@ -116,10 +116,49 @@ pub(crate) fn read_u16_le_at(buf: &[u8], offset: usize) -> Option<u16> {
 }
 
 /// Reads a little-endian `f64` at an absolute byte offset, or `None` on out-of-bounds.
-#[allow(dead_code)]
 pub(crate) fn read_f64_le_at(buf: &[u8], offset: usize) -> Option<f64> {
     let end = offset.checked_add(8)?;
     let bytes = buf.get(offset..end)?;
     let arr: [u8; 8] = bytes.try_into().ok()?;
     Some(f64::from_le_bytes(arr))
+}
+
+/// Reads a little-endian `f32` at an absolute byte offset, or `None` on out-of-bounds.
+pub(crate) fn read_f32_le_at(buf: &[u8], offset: usize) -> Option<f32> {
+    let end = offset.checked_add(4)?;
+    let bytes = buf.get(offset..end)?;
+    let arr: [u8; 4] = bytes.try_into().ok()?;
+    Some(f32::from_le_bytes(arr))
+}
+
+/// Reads a little-endian `u64` at an absolute byte offset, or `None` on out-of-bounds.
+pub(crate) fn read_u64_le_at(buf: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let bytes = buf.get(offset..end)?;
+    let arr: [u8; 8] = bytes.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
+}
+
+/// Reads a little-endian `i16` at an absolute byte offset, or `None` on out-of-bounds.
+pub(crate) fn read_i16_le_at(buf: &[u8], offset: usize) -> Option<i16> {
+    let end = offset.checked_add(2)?;
+    let bytes = buf.get(offset..end)?;
+    let arr: [u8; 2] = bytes.try_into().ok()?;
+    Some(i16::from_le_bytes(arr))
+}
+
+/// Reads a little-endian `i32` at an absolute byte offset, or `None` on out-of-bounds.
+pub(crate) fn read_i32_le_at(buf: &[u8], offset: usize) -> Option<i32> {
+    let end = offset.checked_add(4)?;
+    let bytes = buf.get(offset..end)?;
+    let arr: [u8; 4] = bytes.try_into().ok()?;
+    Some(i32::from_le_bytes(arr))
+}
+
+/// Reads a little-endian `i64` at an absolute byte offset, or `None` on out-of-bounds.
+pub(crate) fn read_i64_le_at(buf: &[u8], offset: usize) -> Option<i64> {
+    let end = offset.checked_add(8)?;
+    let bytes = buf.get(offset..end)?;
+    let arr: [u8; 8] = bytes.try_into().ok()?;
+    Some(i64::from_le_bytes(arr))
 }

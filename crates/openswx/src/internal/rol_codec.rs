@@ -17,6 +17,12 @@ pub(crate) fn rol_decode(encoded: &[u8], key: u32) -> String {
     result
 }
 
+/// Encodes a printable ASCII stream name using the inverse of `decode_key`.
+pub(crate) fn rol_encode(name: &str, decode_key: u32) -> Vec<u8> {
+    let encode_shift = 8u32.saturating_sub(decode_key & 7) & 7;
+    name.bytes().map(|b| rol_byte(b, encode_shift)).collect()
+}
+
 /// Returns `true` iff `name` is non-empty and consists strictly of printable ASCII (`0x20..0x7F`).
 pub(crate) fn is_valid_stream_name(name: &str) -> bool {
     if name.is_empty() {

@@ -1,4 +1,4 @@
-//! Pure-Rust reader for SolidWorks (2015+) document metadata, container streams,
+//! Pure-Rust reader and editor for SolidWorks document metadata, container streams,
 //! Parasolid stream extraction, and 2D drawing geometry.
 
 #![forbid(unsafe_code)]
@@ -7,6 +7,7 @@ pub mod container;
 pub mod document;
 pub mod drawing;
 pub mod drawing_probe;
+pub mod editor;
 pub mod error;
 pub(crate) mod internal;
 pub mod svg_writer;
@@ -34,9 +35,10 @@ pub use drawing::{
     read_tables_xml, read_view_buckets, read_view_placements, split_line_by_tessellation,
 };
 pub use drawing_probe::{BinaryClassDeclaration, DrawingBinaryProbe, probe_drawing_binary};
+pub use editor::{PropertyValue, ReferenceReplacementReport, SwxEditor};
 pub use error::{Error, Result};
 pub use svg_writer::{SvgOptions, write_sheet_svg};
 pub use types::{
-    Component, Configuration, CutListItem, Document, DocumentType, IDENTITY_TRANSFORM,
-    MassProperties, Sheet, SheetView,
+    BoundingEnvelope, Component, Configuration, CutListItem, Document, DocumentType,
+    IDENTITY_TRANSFORM, LengthUnit, MassProperties, Sheet, SheetView, VirtualComponent,
 };

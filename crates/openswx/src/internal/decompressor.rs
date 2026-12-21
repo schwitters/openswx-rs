@@ -1,8 +1,10 @@
 //! Raw-deflate, zlib, and ZLB decompression wrappers with output size caps.
 
-use std::io::Read;
+use std::io::{Read, Write};
 
+use flate2::Compression;
 use flate2::read::{DeflateDecoder, ZlibDecoder};
+use flate2::write::DeflateEncoder;
 
 use crate::internal::byte_reader::read_u32_le_at;
 
@@ -12,6 +14,9 @@ pub(crate) const MAX_INFLATED_SIZE: usize = 128 * 1024 * 1024;
 const ZLB_HEADER_SIZE: usize = 24;
 const ZLB_UNCOMPRESSED_SIZE_OFFSET: usize = 16;
 const ZLB_COMPRESSED_SIZE_OFFSET: usize = 20;
+const ZLB_WRAPPER_MAGIC: [u8; 16] = [
+    0x23, 0x1D, 0xD5, 0x71, 0xDA, 0x81, 0x48, 0xA2, 0xA8, 0x58, 0x98, 0xB2, 0x1B, 0x89, 0xEF, 0x99,
+];
 
 /// Result of inflating a zlib stream, including consumed input bytes.
 pub(crate) struct InflateZlibResult {
@@ -75,19 +80,33 @@ pub(crate) fn inflate_zlib(
     })
 }
 
-/// Decompresses a ZLB block (16-byte hash + `u32` uncompressed size + `u32`
-/// compressed size + raw deflate payload).
-#[allow(dead_code)]
+/// Compresses `uncompressed` using raw deflate (no zlib header).
+pub(crate) fn deflate_raw(uncompressed: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(uncompressed).ok()?;
+    encoder.finish().ok()
+}
+
+/// Decompresses a ZLB block (16-byte magic/hash + `u32` uncompressed size + `u32`
+/// compressed size + zlib or raw-deflate payload).
 pub(crate) fn inflate_zlb(zlb_block: &[u8]) -> Option<Vec<u8>> {
     if zlb_block.len() < ZLB_HEADER_SIZE {
         return None;
     }
     let usz = usize::try_from(read_u32_le_at(zlb_block, ZLB_UNCOMPRESSED_SIZE_OFFSET)?).ok()?;
     let csz = usize::try_from(read_u32_le_at(zlb_block, ZLB_COMPRESSED_SIZE_OFFSET)?).ok()?;
+    if usz == 0 || csz == 0 {
+        return Some(Vec::new());
+    }
     let end = ZLB_HEADER_SIZE.checked_add(csz)?;
     let payload = zlb_block.get(ZLB_HEADER_SIZE..end)?;
-    if payload.is_empty() {
-        return Some(Vec::new());
+    if zlb_block.get(..16) == Some(ZLB_WRAPPER_MAGIC.as_slice())
+        && let Some(res) = inflate_zlib(payload, usz)
+    {
+        return Some(res.data);
+    }
+    if let Some(res) = inflate_zlib(payload, usz) {
+        return Some(res.data);
     }
     let decoder = DeflateDecoder::new(payload);
     read_capped(decoder, usz)

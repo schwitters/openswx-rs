@@ -51,7 +51,8 @@ fn extract_section(section: Node<'_, '_>, out: &mut BTreeMap<String, String>) {
     }
 }
 
-fn parse_mass_prop_string(raw: &str) -> Option<MassProperties> {
+/// Parses a comma/whitespace-separated SolidWorks mass-property cache string.
+pub(crate) fn parse_mass_prop_string(raw: &str) -> Option<MassProperties> {
     let mut vals = [0.0f64; 14];
     let mut idx = 0usize;
 
@@ -291,6 +292,9 @@ fn parse_sw_reference(ref_node: Node<'_, '_>, lookup: &CompInstanceLookup) -> Co
     {
         comp.path.clone_from(path);
     }
+    comp.is_virtual = parse_bool_attr(ref_node.attribute("swIsVirtual"))
+        || comp.path.contains('^')
+        || comp.name.contains('^');
     if comp.configuration_name.is_empty()
         && let Some(cfg_name) = lookup.model_config_names.get(model_ref)
     {

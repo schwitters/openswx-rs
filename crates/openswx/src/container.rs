@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 use crate::internal::byte_reader::read_u32_le_at;
 use crate::internal::decompressor::{MAX_INFLATED_SIZE, inflate_zlib};
 use crate::internal::modern_parser::{is_modern_swx, is_zip_opc, parse_modern_format};
-use crate::internal::ole2_parser::is_ole2;
+use crate::internal::ole2_parser::{is_ole2, parse_ole2_format};
 use crate::internal::stream_store::StreamMap;
 
 const PARASOLID_WRAPPER_MARKER: [u8; 16] = [
@@ -21,6 +21,8 @@ pub enum ContainerKind {
     /// SolidWorks 2015+ modern chunk/stream container.
     #[default]
     Modern,
+    /// Legacy pre-2015 OLE2/CFB compound document container.
+    Ole2,
 }
 
 /// Decode status of an inline stream chunk inside a modern container.
@@ -268,9 +270,7 @@ pub fn inspect_container_bytes(bytes: &[u8]) -> Result<ContainerInspection> {
         });
     }
     if is_ole2(bytes) {
-        return Err(Error::UnsupportedFormat {
-            reason: "SolidWorks pre-2015 format (OLE2/CFB) is not supported".to_owned(),
-        });
+        return inspect_ole2_bytes(bytes);
     }
     if is_zip_opc(bytes) {
         return Err(Error::UnsupportedFormat {
@@ -299,6 +299,50 @@ pub fn inspect_container_bytes(bytes: &[u8]) -> Result<ContainerInspection> {
         }
     }
     Ok(inspection)
+}
+
+fn inspect_ole2_bytes(bytes: &[u8]) -> Result<ContainerInspection> {
+    let mut streams = StreamMap::new();
+    if !parse_ole2_format(bytes, &mut streams) {
+        return Err(Error::InvalidFormat {
+            reason: "failed to parse legacy OLE2/CFB SolidWorks container".to_owned(),
+        });
+    }
+    let file_size = u64::try_from(bytes.len()).unwrap_or(0);
+    let mut entries: Vec<(String, Vec<u8>)> = streams.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let stream_infos = entries
+        .into_iter()
+        .map(|(name, decoded_data)| {
+            let decoded_size = u64::try_from(decoded_data.len()).unwrap_or(0);
+            let uncompressed_size = u32::try_from(decoded_data.len()).unwrap_or(u32::MAX);
+            StreamInfo {
+                decoded_size,
+                uncompressed_size,
+                name,
+                status: if decoded_size == 0 {
+                    StreamDecodeStatus::Empty
+                } else {
+                    StreamDecodeStatus::Decoded
+                },
+                size_matches: true,
+                crc_matches: true,
+                selected_as_primary: true,
+                decoded_data,
+                ..StreamInfo::default()
+            }
+        })
+        .collect();
+
+    Ok(ContainerInspection {
+        kind: ContainerKind::Ole2,
+        file_size,
+        claimed_bytes: file_size,
+        unknown_bytes: 0,
+        streams: stream_infos,
+        ..ContainerInspection::default()
+    })
 }
 
 /// Inspects a modern SolidWorks container file on disk without interpreting its streams.
