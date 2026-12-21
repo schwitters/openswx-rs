@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 
 use openswx::{Component, Configuration, CutListItem, Document, DocumentType};
 
-use crate::config::{BomConfig, ValidationRuleConfig};
+use crate::config::BomConfig;
 use crate::error::{BomError, Result};
 use crate::model::{BomDiagnostic, BomNode, BomResult, DiagnosticSeverity};
 use crate::resolver::{DocumentResolver, extract_filename};
+use crate::validator::{check_drawing_view_consistency, validate_bom_tree};
 
 const PART_IN_PART_GUID_PROP: &str = "5ADABB403F1A11E2A25F0800200C9A66";
 
@@ -30,6 +31,8 @@ pub fn build_bom(
             reason: format!("entry document not found: '{entry_str}'"),
         })?;
 
+    let drawing_diags =
+        check_drawing_view_consistency(&resolved_path, &entry_doc, config, resolver);
     let (root_path, root_doc, config_name) =
         resolve_root_model(&resolved_path, &entry_doc, config, resolver)?;
 
@@ -43,8 +46,8 @@ pub fn build_bom(
         &mut visited,
     )?;
 
-    let mut diagnostics = Vec::new();
-    validate_node(&mut root, config);
+    validate_bom_tree(&mut root, config);
+    let mut diagnostics = drawing_diags;
     collect_node_diagnostics(&root, &mut diagnostics);
 
     Ok(BomResult { root, diagnostics })
@@ -181,6 +184,7 @@ fn build_node(
             .cloned(),
         is_cutlist_item: false,
         is_part_in_part: false,
+        is_synthesized: false,
         is_missing: false,
         fields,
         diagnostics: Vec::new(),
@@ -195,6 +199,8 @@ fn build_node(
     if visited.insert(visit_key.clone()) {
         populate_children(doc_path, &cfg, &mut node, config, resolver, visited)?;
         visited.remove(&visit_key);
+    } else if config.structure_validations.detect_circular {
+        record_circular_diagnostic(&mut node, doc_path, &cfg.name);
     }
 
     if let Some(rule) = config.kind_rule(&node.kind)
@@ -329,6 +335,7 @@ fn process_cutlist_item(item: &CutListItem, parent_node: &mut BomNode, config: &
             .cloned(),
         is_cutlist_item: true,
         is_part_in_part,
+        is_synthesized: false,
         is_missing: false,
         fields,
         diagnostics: Vec::new(),
@@ -357,6 +364,7 @@ fn attach_material_child(parent: &mut BomNode, mat_kind: &str) {
         material_number: None,
         is_cutlist_item: true,
         is_part_in_part: false,
+        is_synthesized: true,
         is_missing: false,
         fields: BTreeMap::new(),
         diagnostics: Vec::new(),
@@ -387,6 +395,7 @@ fn missing_component_node(comp: &Component) -> BomNode {
         material_number: None,
         is_cutlist_item: false,
         is_part_in_part: false,
+        is_synthesized: false,
         is_missing: true,
         fields: BTreeMap::new(),
         diagnostics: vec![BomDiagnostic {
@@ -406,6 +415,17 @@ fn should_exclude_component(comp: &Component, config: &BomConfig) -> bool {
         || (f.exclude_virtual && comp.is_virtual)
 }
 
+fn record_circular_diagnostic(node: &mut BomNode, doc_path: &Path, cfg_name: &str) {
+    node.diagnostics.push(BomDiagnostic {
+        severity: DiagnosticSeverity::Error,
+        code: "bom_is_circular".to_owned(),
+        message: format!(
+            "circular reference detected for '{}' (configuration '{cfg_name}')",
+            doc_path.display()
+        ),
+    });
+}
+
 fn default_kind_for(doc_type: DocumentType) -> &'static str {
     match doc_type {
         DocumentType::Assembly => "BG",
@@ -422,59 +442,6 @@ fn apply_kind_pre_rules(node: &mut BomNode, config: &BomConfig) -> bool {
         node.kind = target.clone();
     }
     rule.remove_children
-}
-
-fn validate_node(node: &mut BomNode, config: &BomConfig) {
-    if !node.is_missing {
-        for rule in &config.validations {
-            if rule
-                .not_for_kinds
-                .iter()
-                .any(|k| k.eq_ignore_ascii_case(&node.kind))
-            {
-                continue;
-            }
-            check_rule(node, rule, config);
-        }
-    }
-    for child in &mut node.children {
-        validate_node(child, config);
-    }
-}
-
-fn check_rule(node: &mut BomNode, rule: &ValidationRuleConfig, config: &BomConfig) {
-    let value = match rule.field.as_str() {
-        "kind" => node.kind.as_str(),
-        "number" => node.number.as_str(),
-        other => node.fields.get(other).map_or("", String::as_str),
-    };
-    if rule.not_empty && value.trim().is_empty() {
-        node.diagnostics.push(BomDiagnostic {
-            severity: DiagnosticSeverity::Error,
-            code: rule.name.clone(),
-            message: format!("node '{}': field '{}' is empty", node.name, rule.field),
-        });
-    }
-    if rule.is_known_kind && !value.is_empty() && config.kind_rule(value).is_none() {
-        node.diagnostics.push(BomDiagnostic {
-            severity: DiagnosticSeverity::Warning,
-            code: rule.name.clone(),
-            message: format!("node '{}': unknown kind '{value}'", node.name),
-        });
-    }
-    if rule.digits_only
-        && !value.is_empty()
-        && !value.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-    {
-        node.diagnostics.push(BomDiagnostic {
-            severity: DiagnosticSeverity::Error,
-            code: rule.name.clone(),
-            message: format!(
-                "node '{}': field '{}' value '{value}' is not numeric",
-                node.name, rule.field
-            ),
-        });
-    }
 }
 
 fn collect_node_diagnostics(node: &BomNode, out: &mut Vec<BomDiagnostic>) {

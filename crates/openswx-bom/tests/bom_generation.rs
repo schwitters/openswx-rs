@@ -220,3 +220,70 @@ fn drawing_rejects_ambiguous_configurations_and_loads_example_toml() {
     let err = build_bom(Path::new("Drw.SLDDRW"), &cfg, &mut resolver).unwrap_err();
     assert!(matches!(err, BomError::AmbiguousDrawingConfig { .. }));
 }
+
+#[test]
+fn toml_validations_catch_empty_circular_external_ms_and_forbidden_fields() {
+    let toml_rules = r#"
+[structure_validations]
+allow_empty = false
+require_root_number = true
+detect_circular = true
+
+[[known_kinds]]
+name = "BG"
+forbidden_fields = ["dim1"]
+
+[[known_kinds]]
+name = "MS"
+disallowed_as_external = true
+
+[[mapping]]
+property = "Teilenummer"
+field = "number"
+
+[[mapping]]
+property = "Art"
+field = "kind"
+
+[[mapping]]
+property = "Dim1"
+field = "dim1"
+
+[[validations]]
+name = "number_digits"
+field = "number"
+digits_only = true
+severity = "warning"
+message = "Only digits allowed"
+"#;
+    let cfg = BomConfig::from_toml_str(toml_rules).expect("parse rules");
+
+    let mut resolver = InMemoryResolver::default();
+    resolver.insert(
+        "ExtMs.SLDPRT",
+        part_doc(&[("Teilenummer", "ABC"), ("Art", "MS")]),
+    );
+    resolver.insert(
+        "Loop.SLDASM",
+        Document {
+            doc_type: DocumentType::Assembly,
+            global_properties: props(&[("Teilenummer", "100"), ("Art", "BG"), ("Dim1", "55")]),
+            configurations: vec![Configuration {
+                name: "Default".to_owned(),
+                components: vec![
+                    comp("Self", r"C:\Loop.SLDASM", false),
+                    comp("ExtMs", r"C:\ExtMs.SLDPRT", false),
+                ],
+                ..Configuration::default()
+            }],
+            ..Document::default()
+        },
+    );
+
+    let res = build_bom(Path::new("Loop.SLDASM"), &cfg, &mut resolver).expect("build");
+    let codes: Vec<&str> = res.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"bomitem_dim1_not_allowed"), "{codes:?}");
+    assert!(codes.contains(&"bom_is_circular"), "{codes:?}");
+    assert!(codes.contains(&"kind_disallowed_external"), "{codes:?}");
+    assert!(codes.contains(&"number_digits"), "{codes:?}");
+}

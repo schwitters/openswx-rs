@@ -5,9 +5,10 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BomError, Result};
+use crate::model::DiagnosticSeverity;
 
 /// Rule describing a known part/assembly kind (e.g. `BG`, `FT`, `KT`, `KG`, `SC`, `MT`, `MS`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct KindRule {
     /// Kind tag name (e.g. `"KG"`, `"FT"`, `"SC"`).
     pub name: String,
@@ -20,6 +21,52 @@ pub struct KindRule {
     /// Optional synthetic child kind to attach for raw material (e.g. `FT` -> `MS`).
     #[serde(default)]
     pub synthesize_material_child: Option<String>,
+    /// Canonical fields that must be non-empty/non-zero on nodes of this kind.
+    #[serde(default)]
+    pub required_fields: Vec<String>,
+    /// Canonical fields that must be absent or zero on nodes of this kind.
+    #[serde(default)]
+    pub forbidden_fields: Vec<String>,
+    /// Require `quantity > 0`.
+    #[serde(default)]
+    pub require_quantity: bool,
+    /// Forbid `quantity > 0` (e.g. cut-list items that use `count` instead).
+    #[serde(default)]
+    pub forbid_quantity: bool,
+    /// Require `count > 0`.
+    #[serde(default)]
+    pub require_count: bool,
+    /// Forbid non-zero `count` (e.g. assemblies that use `quantity`).
+    #[serde(default)]
+    pub forbid_count: bool,
+    /// Reject this kind when it appears as an external CAD node (only synthetic nodes allowed).
+    #[serde(default)]
+    pub disallowed_as_external: bool,
+}
+
+/// Structure- and drawing-level BOM validation toggles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StructureValidationConfig {
+    /// Allow a root assembly/weldment BOM with zero child items (`BOM_CONTAINS_NO_ITEMS`).
+    pub allow_empty: bool,
+    /// Require the root node to have a non-empty part number (`BOM_HAS_NO_NUMBER`).
+    pub require_root_number: bool,
+    /// Emit an error diagnostic when a circular reference is encountered (`BOM_IS_CIRCULAR`).
+    pub detect_circular: bool,
+    /// When starting from a `.SLDDRW`, check every view references an existing model and configuration.
+    pub check_drawing_views: bool,
+}
+
+impl Default for StructureValidationConfig {
+    fn default() -> Self {
+        Self {
+            allow_empty: true,
+            require_root_number: true,
+            detect_circular: true,
+            check_drawing_views: true,
+        }
+    }
 }
 
 /// Enforces a specific SolidWorks configuration when a part has a given kind.
@@ -78,6 +125,9 @@ pub struct ValidationRuleConfig {
     pub name: String,
     /// Canonical field name to validate (`"kind"`, `"number"`, etc.).
     pub field: String,
+    /// Optional whitelist of kinds this rule applies to (empty means all kinds).
+    #[serde(default)]
+    pub for_kinds: Vec<String>,
     /// Kinds exempt from this validation rule.
     #[serde(default)]
     pub not_for_kinds: Vec<String>,
@@ -87,24 +137,45 @@ pub struct ValidationRuleConfig {
     /// Require the field value to appear in `known_kinds`.
     #[serde(default)]
     pub is_known_kind: bool,
-    /// Require the field value to contain only ASCII digits (or hyphens/digits when non-empty).
+    /// Require the field value to contain only ASCII digits (or hyphens when non-empty).
     #[serde(default)]
     pub digits_only: bool,
+    /// Optional set of allowed literal values (case-insensitive when non-empty).
+    #[serde(default)]
+    pub allowed_values: Vec<String>,
+    /// Optional minimum character length.
+    #[serde(default)]
+    pub min_len: Option<usize>,
+    /// Optional maximum character length.
+    #[serde(default)]
+    pub max_len: Option<usize>,
+    /// Diagnostic severity (`"error"` or `"warning"`, defaults to `"error"`).
+    #[serde(default = "default_error_severity")]
+    pub severity: DiagnosticSeverity,
+    /// Optional custom error message template.
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+const fn default_error_severity() -> DiagnosticSeverity {
+    DiagnosticSeverity::Error
 }
 
 /// Top-level TOML configuration for BOM generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BomConfig {
-    /// Known component kinds and transformation rules.
+    /// Known component kinds and transformation/validation rules.
     pub known_kinds: Vec<KindRule>,
     /// Configuration enforcement rules by kind.
     pub enforce_configuration_for_kind: Vec<ConfigEnforcement>,
     /// Occurrence and kind exclusion filters.
     pub filter: FilterConfig,
+    /// Structure- and drawing-level validation settings.
+    pub structure_validations: StructureValidationConfig,
     /// Property-to-canonical-field mappings.
     pub mapping: Vec<PropertyMapping>,
-    /// Post-build validation rules.
+    /// Post-build field validation rules.
     pub validations: Vec<ValidationRuleConfig>,
 }
 
@@ -145,23 +216,36 @@ impl BomConfig {
                 config_name: "Standard<Wie geschweißt>".to_owned(),
             }],
             filter: FilterConfig::default(),
+            structure_validations: StructureValidationConfig::default(),
             mapping: default_property_mappings(),
             validations: vec![
                 ValidationRuleConfig {
                     name: "kind_valid".to_owned(),
                     field: "kind".to_owned(),
+                    for_kinds: Vec::new(),
                     not_for_kinds: Vec::new(),
                     not_empty: true,
                     is_known_kind: true,
                     digits_only: false,
+                    allowed_values: Vec::new(),
+                    min_len: None,
+                    max_len: None,
+                    severity: DiagnosticSeverity::Error,
+                    message: None,
                 },
                 ValidationRuleConfig {
                     name: "number_present".to_owned(),
                     field: "number".to_owned(),
+                    for_kinds: Vec::new(),
                     not_for_kinds: vec!["NS".to_owned(), "NZ".to_owned()],
                     not_empty: true,
                     is_known_kind: false,
                     digits_only: false,
+                    allowed_values: Vec::new(),
+                    min_len: None,
+                    max_len: None,
+                    severity: DiagnosticSeverity::Error,
+                    message: None,
                 },
             ],
         }
@@ -188,28 +272,43 @@ impl BomConfig {
 fn default_known_kinds() -> Vec<KindRule> {
     let simple = |name: &str| KindRule {
         name: name.to_owned(),
-        remove_children: false,
-        convert_to: None,
-        synthesize_material_child: None,
+        ..KindRule::default()
     };
     vec![
-        simple("BG"),
+        KindRule {
+            name: "BG".to_owned(),
+            require_quantity: true,
+            forbidden_fields: vec![
+                "material_number".to_owned(),
+                "dim1".to_owned(),
+                "dim2".to_owned(),
+            ],
+            ..KindRule::default()
+        },
         KindRule {
             name: "FT".to_owned(),
-            remove_children: false,
-            convert_to: None,
             synthesize_material_child: Some("MS".to_owned()),
+            require_quantity: true,
+            ..KindRule::default()
         },
         simple("KT"),
         KindRule {
             name: "KG".to_owned(),
             remove_children: true,
             convert_to: Some("KT".to_owned()),
-            synthesize_material_child: None,
+            ..KindRule::default()
         },
         simple("SC"),
-        simple("MT"),
-        simple("MS"),
+        KindRule {
+            name: "MT".to_owned(),
+            require_count: true,
+            ..KindRule::default()
+        },
+        KindRule {
+            name: "MS".to_owned(),
+            disallowed_as_external: true,
+            ..KindRule::default()
+        },
         simple("NS"),
         simple("NZ"),
         simple("BL"),

@@ -1,14 +1,26 @@
-# Example BOM generation rules for `openswx-bom` / `openswx bom --rules`
+# Example TOML BOM generation & validation rules for `openswx-bom` / `openswx bom --rules`
+
+[structure_validations]
+allow_empty = false
+require_root_number = true
+detect_circular = true
+check_drawing_views = true
 
 [[known_kinds]]
 name = "BG"
+require_quantity = true
+forbidden_fields = ["material_number", "dim1", "dim2"]
 
 [[known_kinds]]
 name = "FT"
 synthesize_material_child = "MS"
+require_quantity = true
+required_fields = ["number", "material_number"]
 
 [[known_kinds]]
 name = "KT"
+require_quantity = true
+forbidden_fields = ["material_number", "dim1", "dim2"]
 
 [[known_kinds]]
 name = "KG"
@@ -17,12 +29,16 @@ convert_to = "KT"
 
 [[known_kinds]]
 name = "SC"
+require_quantity = true
 
 [[known_kinds]]
 name = "MT"
+require_count = true
+required_fields = ["dim1"]
 
 [[known_kinds]]
 name = "MS"
+disallowed_as_external = true
 
 [[known_kinds]]
 name = "NS"
@@ -79,9 +95,12 @@ name = "kind_valid"
 field = "kind"
 not_empty = true
 is_known_kind = true
+severity = "error"
 
 [[validations]]
 name = "number_present"
 field = "number"
 not_for_kinds = ["NS", "NZ"]
 not_empty = true
+severity = "error"
+message = "Teilenummer fehlt"

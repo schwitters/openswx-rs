@@ -12,10 +12,12 @@ pub mod config;
 pub mod error;
 pub mod model;
 pub mod resolver;
+pub(crate) mod validator;
 
 pub use builder::build_bom;
 pub use config::{
-    BomConfig, ConfigEnforcement, FilterConfig, KindRule, PropertyMapping, ValidationRuleConfig,
+    BomConfig, ConfigEnforcement, FilterConfig, KindRule, PropertyMapping,
+    StructureValidationConfig, ValidationRuleConfig,
 };
 pub use error::{BomError, Result};
 pub use model::{BomDiagnostic, BomNode, BomResult, DiagnosticSeverity, format_bom_tree};

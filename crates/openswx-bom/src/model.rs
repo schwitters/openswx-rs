@@ -3,10 +3,11 @@
 use std::collections::BTreeMap;
 
 use openswx::DocumentType;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Diagnostic severity attached to a BOM node or overall BOM result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum DiagnosticSeverity {
     /// Informational or non-blocking warning.
     Warning,
@@ -54,6 +55,8 @@ pub struct BomNode {
     pub is_cutlist_item: bool,
     /// Whether this cut-list item was detected as an embedded part-in-part.
     pub is_part_in_part: bool,
+    /// Whether this node was synthesized by a BOM rule (e.g. `FT -> MS`).
+    pub is_synthesized: bool,
     /// Whether the referenced document could not be resolved on disk.
     pub is_missing: bool,
     /// All mapped canonical fields (`description`, `revision`, `status`, etc.).
