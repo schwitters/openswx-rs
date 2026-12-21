@@ -9,7 +9,7 @@ use crate::internal::metadata_reader::{
     discover_virtual_components, extract_bounding_envelope, extract_length_unit,
     extract_preview_bmp,
 };
-use crate::internal::modern_parser::{is_modern_swx, is_zip_opc, parse_modern_format};
+use crate::internal::modern_parser::{is_modern_swx, is_zip_opc, parse_modern_metadata_only};
 use crate::internal::ole2_parser::{is_ole2, parse_ole2_format};
 use crate::internal::oleps_reader::{parse_oleps_summary_info, parse_oleps_user_defined};
 use crate::internal::reference_reader::extract_utf16_cad_references;
@@ -222,7 +222,7 @@ fn parse_file_streams(data: &[u8]) -> Result<StreamMap> {
         });
     }
     let mut streams = StreamMap::new();
-    if !parse_modern_format(data, &mut streams, None) {
+    if !parse_modern_metadata_only(data, &mut streams) {
         return Err(Error::InvalidFormat {
             reason: "failed to parse modern SolidWorks format".to_owned(),
         });

@@ -6,7 +6,7 @@ use crate::container::{
     CacheCellInfo, ContainerInspection, DirectoryEntryInfo, StreamDecodeStatus, StreamInfo,
     UnknownMarkerInfo, UnknownRegion,
 };
-use crate::internal::byte_reader::read_u32_le_at;
+use crate::internal::byte_reader::{read_u16_le_at, read_u32_le_at};
 use crate::internal::decompressor::inflate_raw;
 use crate::internal::rol_codec::{is_valid_stream_name, rol_decode};
 use crate::internal::stream_store::StreamMap;
@@ -481,6 +481,160 @@ pub(crate) fn parse_modern_format(
         build_coverage(data.len(), insp);
     }
     true
+}
+
+/// Fast-path parser for [`crate::SwxDocument`]: uses the ZIP Central Directory to
+/// decompress only metadata/preview/reference streams, skipping heavy geometry
+/// payloads (`Partition`, `DisplayLists`, `ResolvedFeatures`, `VBLists`, etc.).
+///
+/// Non-metadata stream names needed for discovery (`_MO_VERSION_*`, `Config-N-*`,
+/// `VirtualComp-*`) are registered with empty payloads without decompression.
+/// Falls back to [`parse_modern_format`] if no valid Central Directory is found.
+pub(crate) fn parse_modern_metadata_only(data: &[u8], streams: &mut StreamMap) -> bool {
+    let Some(&key_byte) = data.get(7) else {
+        return false;
+    };
+    let key = u32::from(key_byte);
+    if try_parse_via_central_directory(data, key, streams) {
+        return true;
+    }
+    parse_modern_format(data, streams, None)
+}
+
+fn should_inflate_for_metadata(name: &str) -> bool {
+    name.starts_with("docProps/")
+        || name.starts_with("swXmlContents/")
+        || name.starts_with("SheetPreviews/")
+        || name.starts_with("Images/Sheet_")
+        || name.starts_with("Preview")
+        || name.ends_with("-PreviewPNG")
+        || name.ends_with("-Header")
+        || name.ends_with("-ModelHeader")
+        || matches!(
+            name,
+            "Header2"
+                | "Contents/Header"
+                | "Contents/ModelHeader"
+                | "Contents/CMgrHdr2"
+                | "Contents/CMgrHdr"
+                | "SwDocMgrTempStorage/ReplaceRef"
+        )
+}
+
+fn should_register_name_only(name: &str) -> bool {
+    name.starts_with("_MO_VERSION_")
+        || name.starts_with("Contents/Config-")
+        || name.starts_with("Contents/VirtualComp-")
+        || name.starts_with("VirtualComp-")
+}
+
+fn try_parse_via_central_directory(data: &[u8], key: u32, streams: &mut StreamMap) -> bool {
+    const OUTER_LEN: usize = 8;
+    const EOCD_LEN: usize = 22;
+    let Some(max_root) = data.len().checked_sub(EOCD_LEN) else {
+        return false;
+    };
+    for root in (OUTER_LEN..=max_root).rev() {
+        if let Some((cd_start, cd_end, count)) = match_eocd_at(data, root)
+            && read_metadata_from_cd(data, cd_start, cd_end, count, key, streams)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn match_eocd_at(data: &[u8], root: usize) -> Option<(usize, usize, usize)> {
+    const OUTER_LEN: usize = 8;
+    if read_u32_le_at(data, root.checked_add(4)?)? != 0 {
+        return None;
+    }
+    let count = read_u16_le_at(data, root.checked_add(8)?)?;
+    if count == 0 || read_u16_le_at(data, root.checked_add(10)?)? != count {
+        return None;
+    }
+    if read_u16_le_at(data, root.checked_add(20)?)? != 0 {
+        return None;
+    }
+    let cd_size = usize::try_from(read_u32_le_at(data, root.checked_add(12)?)?).ok()?;
+    let cd_rel = usize::try_from(read_u32_le_at(data, root.checked_add(16)?)?).ok()?;
+    let cd_start = OUTER_LEN.checked_add(cd_rel)?;
+    if cd_start.checked_add(cd_size)? != root {
+        return None;
+    }
+    Some((cd_start, root, usize::from(count)))
+}
+
+fn read_metadata_from_cd(
+    data: &[u8],
+    cd_start: usize,
+    cd_end: usize,
+    count: usize,
+    key: u32,
+    streams: &mut StreamMap,
+) -> bool {
+    const CENTRAL_FIXED_LEN: usize = 46;
+    const OUTER_LEN: usize = 8;
+    let mut pos = cd_start;
+    let mut entries = Vec::with_capacity(count);
+
+    for _ in 0..count {
+        let Some(fixed_end) = pos.checked_add(CENTRAL_FIXED_LEN) else {
+            return false;
+        };
+        if fixed_end > cd_end
+            || data.get(pos.saturating_add(6)..pos.saturating_add(12))
+                != Some(MARKER_PREFIX.as_slice())
+        {
+            return false;
+        }
+        let Some(name_len) = read_u16_le_at(data, pos.saturating_add(28)).map(usize::from) else {
+            return false;
+        };
+        let Some(extra_len) = read_u16_le_at(data, pos.saturating_add(30)).map(usize::from) else {
+            return false;
+        };
+        let Some(comment_len) = read_u16_le_at(data, pos.saturating_add(32)).map(usize::from)
+        else {
+            return false;
+        };
+        let Some(local_rel) =
+            read_u32_le_at(data, pos.saturating_add(42)).and_then(|v| usize::try_from(v).ok())
+        else {
+            return false;
+        };
+        let Some(name_end) = fixed_end.checked_add(name_len) else {
+            return false;
+        };
+        let Some(name_bytes) = data.get(fixed_end..name_end) else {
+            return false;
+        };
+        let name = rol_decode(name_bytes, key);
+        if !is_valid_stream_name(&name) {
+            return false;
+        }
+        entries.push((name, OUTER_LEN.saturating_add(local_rel).saturating_add(4)));
+        let Some(next) = name_end
+            .checked_add(extra_len)
+            .and_then(|p| p.checked_add(comment_len))
+        else {
+            return false;
+        };
+        pos = next;
+    }
+    if pos > cd_end {
+        return false;
+    }
+
+    for (name, local_marker) in entries {
+        if should_inflate_for_metadata(&name) {
+            let mut none_insp = None;
+            let _ = parse_chunk_at(data, local_marker, key, streams, &mut none_insp);
+        } else if should_register_name_only(&name) {
+            streams.entry(name).or_default();
+        }
+    }
+    !streams.is_empty()
 }
 
 #[cfg(test)]
