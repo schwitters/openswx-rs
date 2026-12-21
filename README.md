@@ -280,7 +280,7 @@ fn main() -> openswx_bom::Result<()> {
 
 ## TOML BOM Rules Reference
 
-See [`crates/openswx-bom/bom-rules.example.toml`](crates/openswx-bom/bom-rules.example.toml) for a complete working example.
+For the complete field-by-field reference (all sections, types, defaults, reserved vs. custom field names, diagnostic codes, and profile recipes), see [`doc/bom-rules.md`](doc/bom-rules.md) and the working example [`crates/openswx-bom/bom-rules.example.toml`](crates/openswx-bom/bom-rules.example.toml).
 
 ```toml
 # Structure- and drawing-level checks
