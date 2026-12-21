@@ -44,6 +44,7 @@ pub fn build_bom(
         config,
         resolver,
         &mut visited,
+        0,
     )?;
 
     validate_bom_tree(&mut root, config);
@@ -149,6 +150,7 @@ fn build_node(
     config: &BomConfig,
     resolver: &mut dyn DocumentResolver,
     visited: &mut BTreeSet<String>,
+    depth: usize,
 ) -> Result<BomNode> {
     let cfg = find_configuration(doc, config_name)
         .or_else(|| doc.configurations.first())
@@ -195,12 +197,14 @@ fn build_node(
         return Ok(node);
     }
 
-    let visit_key = format!("{}::{}", doc_path.display(), cfg.name).to_ascii_lowercase();
-    if visited.insert(visit_key.clone()) {
-        populate_children(doc_path, &cfg, &mut node, config, resolver, visited)?;
-        visited.remove(&visit_key);
-    } else if config.structure_validations.detect_circular {
-        record_circular_diagnostic(&mut node, doc_path, &cfg.name);
+    if config.max_depth.is_none_or(|limit| depth < limit) {
+        let visit_key = format!("{}::{}", doc_path.display(), cfg.name).to_ascii_lowercase();
+        if visited.insert(visit_key.clone()) {
+            populate_children(doc_path, &cfg, &mut node, config, resolver, visited, depth)?;
+            visited.remove(&visit_key);
+        } else if config.structure_validations.detect_circular {
+            record_circular_diagnostic(&mut node, doc_path, &cfg.name);
+        }
     }
 
     if let Some(rule) = config.kind_rule(&node.kind)
@@ -219,12 +223,21 @@ fn populate_children(
     config: &BomConfig,
     resolver: &mut dyn DocumentResolver,
     visited: &mut BTreeSet<String>,
+    depth: usize,
 ) -> Result<()> {
     for comp in &cfg.components {
         if should_exclude_component(comp, config) {
             continue;
         }
-        process_assembly_component(parent_path, comp, parent_node, config, resolver, visited)?;
+        process_assembly_component(
+            parent_path,
+            comp,
+            parent_node,
+            config,
+            resolver,
+            visited,
+            depth,
+        )?;
     }
     for item in &cfg.cut_list {
         if config.filter.exclude_zero_count_cutlist && item.quantity <= 0 {
@@ -242,6 +255,7 @@ fn process_assembly_component(
     config: &BomConfig,
     resolver: &mut dyn DocumentResolver,
     visited: &mut BTreeSet<String>,
+    depth: usize,
 ) -> Result<()> {
     if comp.path.is_empty() {
         return Ok(());
@@ -262,6 +276,7 @@ fn process_assembly_component(
         config,
         resolver,
         visited,
+        depth.saturating_add(1),
     )?;
     if config.is_excluded_kind(&child_node.kind) {
         return Ok(());

@@ -165,6 +165,8 @@ const fn default_error_severity() -> DiagnosticSeverity {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BomConfig {
+    /// Optional maximum recursion depth (`0` = root only, `1` = direct children, `None` = unlimited).
+    pub max_depth: Option<usize>,
     /// Known component kinds and transformation/validation rules.
     pub known_kinds: Vec<KindRule>,
     /// Configuration enforcement rules by kind.
@@ -210,6 +212,7 @@ impl BomConfig {
     #[must_use]
     pub fn default_erp() -> Self {
         Self {
+            max_depth: None,
             known_kinds: default_known_kinds(),
             enforce_configuration_for_kind: vec![ConfigEnforcement {
                 kind: "SC".to_owned(),

@@ -287,3 +287,63 @@ message = "Only digits allowed"
     assert!(codes.contains(&"kind_disallowed_external"), "{codes:?}");
     assert!(codes.contains(&"number_digits"), "{codes:?}");
 }
+
+#[test]
+fn max_depth_limits_recursive_expansion() {
+    let mut resolver = InMemoryResolver::default();
+    resolver.insert(
+        "Leaf.SLDPRT",
+        part_doc(&[("Teilenummer", "300"), ("Art", "KT")]),
+    );
+    resolver.insert(
+        "Sub.SLDASM",
+        Document {
+            doc_type: DocumentType::Assembly,
+            global_properties: props(&[("Teilenummer", "200"), ("Art", "BG")]),
+            configurations: vec![Configuration {
+                name: "Default".to_owned(),
+                components: vec![comp("Leaf-1", r"C:\Leaf.SLDPRT", false)],
+                ..Configuration::default()
+            }],
+            ..Document::default()
+        },
+    );
+    resolver.insert(
+        "Root.SLDASM",
+        Document {
+            doc_type: DocumentType::Assembly,
+            global_properties: props(&[("Teilenummer", "100"), ("Art", "BG")]),
+            configurations: vec![Configuration {
+                name: "Default".to_owned(),
+                components: vec![comp("Sub-1", r"C:\Sub.SLDASM", false)],
+                ..Configuration::default()
+            }],
+            ..Document::default()
+        },
+    );
+
+    let cfg0 = BomConfig {
+        max_depth: Some(0),
+        ..BomConfig::default()
+    };
+    let r0 = build_bom(Path::new("Root.SLDASM"), &cfg0, &mut resolver).expect("depth 0");
+    assert!(r0.root.children.is_empty());
+
+    let cfg1 = BomConfig {
+        max_depth: Some(1),
+        ..BomConfig::default()
+    };
+    let r1 = build_bom(Path::new("Root.SLDASM"), &cfg1, &mut resolver).expect("depth 1");
+    assert_eq!(r1.root.children.len(), 1);
+    assert_eq!(r1.root.children[0].number, "200");
+    assert!(r1.root.children[0].children.is_empty());
+
+    let r_full = build_bom(
+        Path::new("Root.SLDASM"),
+        &BomConfig::default(),
+        &mut resolver,
+    )
+    .expect("full");
+    assert_eq!(r_full.root.children[0].children.len(), 1);
+    assert_eq!(r_full.root.children[0].children[0].number, "300");
+}

@@ -287,12 +287,16 @@ pub(crate) fn run_bom(
     file: &Path,
     rules_path: Option<&Path>,
     search_dirs: &[PathBuf],
+    max_depth: Option<usize>,
     json: bool,
 ) -> Result<String, String> {
-    let config = match rules_path {
+    let mut config = match rules_path {
         Some(path) => BomConfig::from_toml_file(path).map_err(|e| e.to_string())?,
         None => BomConfig::default_erp(),
     };
+    if max_depth.is_some() {
+        config.max_depth = max_depth;
+    }
     let mut resolver = FileSystemResolver::new(search_dirs.to_vec());
     let result = build_bom(file, &config, &mut resolver).map_err(|e| e.to_string())?;
     if json {

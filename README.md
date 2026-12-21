@@ -142,11 +142,12 @@ openswx refs replace top_assembly.SLDASM \
 # Generate an ASCII BOM tree using the built-in default rules
 openswx bom weldment.SLDPRT
 
-# Use a custom TOML rules file and additional search directories
+# Use a custom TOML rules file, search directories, and optional recursion depth limit
 openswx bom top_assembly.SLDASM \
   --rules crates/openswx-bom/bom-rules.example.toml \
   --search-dir ./parts \
-  --search-dir ./standard-components
+  --search-dir ./standard-components \
+  --max-depth 2
 
 # Output the complete BOM tree and validation diagnostics as JSON
 openswx bom drawing.SLDDRW --rules my-rules.toml --json

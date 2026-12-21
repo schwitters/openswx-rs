@@ -66,6 +66,9 @@ enum Command {
         /// Additional directories to search for referenced parts/assemblies.
         #[arg(long = "search-dir")]
         search_dirs: Vec<PathBuf>,
+        /// Maximum recursion depth (0 = root only, 1 = direct children, omit = unlimited).
+        #[arg(long)]
+        max_depth: Option<usize>,
         /// Output complete BOM and diagnostics as JSON instead of an ASCII tree.
         #[arg(long)]
         json: bool,
@@ -273,8 +276,9 @@ fn dispatch(cli: Cli) -> Result<String, String> {
             file,
             rules,
             search_dirs,
+            max_depth,
             json,
-        } => run_bom(&file, rules.as_deref(), &search_dirs, json),
+        } => run_bom(&file, rules.as_deref(), &search_dirs, max_depth, json),
     }
 }
 
