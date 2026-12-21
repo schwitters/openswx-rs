@@ -1,0 +1,246 @@
+//! Implementation of `openswx` CLI subcommands.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use openswx::{Document, PropertyValue, SwxDocument, SwxEditor};
+use serde::Serialize;
+
+/// Supported value types for `openswx props set`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PropertyTypeArg {
+    Text,
+    Int,
+    Float,
+    Bool,
+    Date,
+}
+
+#[derive(Debug, Serialize)]
+struct DocumentDump<'a> {
+    #[serde(flatten)]
+    document: &'a Document,
+    preview_png_bytes: usize,
+    preview_bmp_bytes: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct ReferencesDump {
+    components: Vec<String>,
+    drawing_views: Vec<String>,
+    replacement_references: Vec<String>,
+    header_references: Vec<String>,
+}
+
+/// Opens `file` and returns its complete metadata serialized as JSON.
+pub(crate) fn run_dump(file: &Path, compact: bool) -> Result<String, String> {
+    let swx = SwxDocument::open(file).map_err(|e| e.to_string())?;
+    let doc = swx.doc();
+    let payload = DocumentDump {
+        document: doc,
+        preview_png_bytes: doc.preview_png.len(),
+        preview_bmp_bytes: doc.preview_bmp.len(),
+    };
+    if compact {
+        serde_json::to_string(&payload).map_err(|e| e.to_string())
+    } else {
+        serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+    }
+}
+
+/// Lists global or configuration-specific custom properties.
+pub(crate) fn run_props_list(
+    file: &Path,
+    config_index: Option<i32>,
+    json: bool,
+) -> Result<String, String> {
+    let swx = SwxDocument::open(file).map_err(|e| e.to_string())?;
+    let props = select_properties(swx.doc(), config_index)?;
+    if json {
+        return serde_json::to_string_pretty(props).map_err(|e| e.to_string());
+    }
+    let lines: Vec<String> = props.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+    Ok(lines.join("\n"))
+}
+
+/// Sets or updates a custom property and writes the updated file.
+pub(crate) fn run_props_set(
+    file: &Path,
+    name: &str,
+    raw_value: &str,
+    config_index: Option<i32>,
+    prop_type: PropertyTypeArg,
+    output: Option<&Path>,
+) -> Result<String, String> {
+    let value = parse_property_value(raw_value, prop_type)?;
+    let mut editor = SwxEditor::open(file).map_err(|e| e.to_string())?;
+    match config_index {
+        Some(idx) => editor
+            .set_configuration_property(idx, name, value)
+            .map_err(|e| e.to_string())?,
+        None => editor
+            .set_global_property(name, value)
+            .map_err(|e| e.to_string())?,
+    }
+    let target = output.unwrap_or(file);
+    editor.save(target).map_err(|e| e.to_string())?;
+    Ok(format!("Updated property '{name}' in {}", target.display()))
+}
+
+/// Removes a custom property and writes the updated file if it existed.
+pub(crate) fn run_props_remove(
+    file: &Path,
+    name: &str,
+    config_index: Option<i32>,
+    output: Option<&Path>,
+) -> Result<String, String> {
+    let mut editor = SwxEditor::open(file).map_err(|e| e.to_string())?;
+    let removed = match config_index {
+        Some(idx) => editor
+            .remove_configuration_property(idx, name)
+            .map_err(|e| e.to_string())?,
+        None => editor
+            .remove_global_property(name)
+            .map_err(|e| e.to_string())?,
+    };
+    if !removed {
+        return Err(format!("property '{name}' not found"));
+    }
+    let target = output.unwrap_or(file);
+    editor.save(target).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "Removed property '{name}' from {}",
+        target.display()
+    ))
+}
+
+/// Lists external document references found in `file`.
+pub(crate) fn run_refs_list(file: &Path, json: bool) -> Result<String, String> {
+    let swx = SwxDocument::open(file).map_err(|e| e.to_string())?;
+    let dump = collect_references(swx.doc());
+    if json {
+        return serde_json::to_string_pretty(&dump).map_err(|e| e.to_string());
+    }
+    let mut all = BTreeSet::new();
+    for path in dump
+        .components
+        .iter()
+        .chain(&dump.drawing_views)
+        .chain(&dump.replacement_references)
+        .chain(&dump.header_references)
+    {
+        all.insert(path.as_str());
+    }
+    Ok(all.into_iter().collect::<Vec<_>>().join("\n"))
+}
+
+/// Replaces external document references matching `old_path` with `new_path`.
+pub(crate) fn run_refs_replace(
+    file: &Path,
+    old_path: &str,
+    new_path: &str,
+    output: Option<&Path>,
+    json: bool,
+) -> Result<String, String> {
+    let mut editor = SwxEditor::open(file).map_err(|e| e.to_string())?;
+    let report = editor
+        .replace_external_reference(old_path, new_path)
+        .map_err(|e| e.to_string())?;
+    let target = output.unwrap_or(file);
+    editor.save(target).map_err(|e| e.to_string())?;
+    if json {
+        return serde_json::to_string_pretty(&report).map_err(|e| e.to_string());
+    }
+    Ok(format!(
+        "Replaced {} occurrence(s) (COMPINSTANCETREE: {}, KeyWords: {}, ReplaceRef: {}, Header2: {}) in {}",
+        report.total(),
+        report.compinstancetree_hits,
+        report.keywords_hits,
+        report.replace_ref_hits,
+        report.header2_hits,
+        target.display()
+    ))
+}
+
+fn select_properties(
+    doc: &Document,
+    config_index: Option<i32>,
+) -> Result<&BTreeMap<String, String>, String> {
+    let Some(idx) = config_index else {
+        return Ok(&doc.global_properties);
+    };
+    doc.configurations
+        .iter()
+        .find(|c| c.index == idx)
+        .map(|c| &c.properties)
+        .ok_or_else(|| format!("configuration index {idx} not found"))
+}
+
+fn parse_property_value(raw: &str, prop_type: PropertyTypeArg) -> Result<PropertyValue, String> {
+    match prop_type {
+        PropertyTypeArg::Text => Ok(PropertyValue::Text(raw.to_owned())),
+        PropertyTypeArg::Int => raw
+            .parse::<i64>()
+            .map(PropertyValue::Integer)
+            .map_err(|e| format!("invalid integer value '{raw}': {e}")),
+        PropertyTypeArg::Float => raw
+            .parse::<f64>()
+            .map(PropertyValue::Float)
+            .map_err(|e| format!("invalid float value '{raw}': {e}")),
+        PropertyTypeArg::Bool => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(PropertyValue::Bool(true)),
+            "false" | "0" | "no" => Ok(PropertyValue::Bool(false)),
+            _ => Err(format!(
+                "invalid boolean value '{raw}' (expected true/false/yes/no/1/0)"
+            )),
+        },
+        PropertyTypeArg::Date => Ok(PropertyValue::Date(raw.to_owned())),
+    }
+}
+
+fn collect_references(doc: &Document) -> ReferencesDump {
+    let mut comp_set = BTreeSet::new();
+    for cfg in &doc.configurations {
+        for comp in &cfg.components {
+            if !comp.path.is_empty() {
+                comp_set.insert(comp.path.clone());
+            }
+        }
+    }
+    let mut view_set = BTreeSet::new();
+    for sheet in &doc.sheets {
+        for view in &sheet.views {
+            if !view.referenced_document.is_empty() {
+                view_set.insert(view.referenced_document.clone());
+            }
+        }
+    }
+    ReferencesDump {
+        components: comp_set.into_iter().collect(),
+        drawing_views: view_set.into_iter().collect(),
+        replacement_references: doc.replacement_references.clone(),
+        header_references: doc.header_references.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_typed_property_values() {
+        assert_eq!(
+            parse_property_value("42", PropertyTypeArg::Int).unwrap(),
+            PropertyValue::Integer(42)
+        );
+        assert_eq!(
+            parse_property_value("3.5", PropertyTypeArg::Float).unwrap(),
+            PropertyValue::Float(3.5)
+        );
+        assert_eq!(
+            parse_property_value("yes", PropertyTypeArg::Bool).unwrap(),
+            PropertyValue::Bool(true)
+        );
+        assert!(parse_property_value("abc", PropertyTypeArg::Int).is_err());
+    }
+}

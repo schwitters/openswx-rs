@@ -12,6 +12,7 @@ use crate::internal::property_writer::push_xml_escaped;
 
 /// Summary of how many external reference occurrences were replaced per stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ReferenceReplacementReport {
     /// Replacements made in `swXmlContents/COMPINSTANCETREE`.
     pub compinstancetree_hits: usize,

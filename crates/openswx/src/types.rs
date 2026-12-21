@@ -16,6 +16,7 @@ pub const IDENTITY_TRANSFORM: [f64; 16] = [
 
 /// Linear length unit configured in the SolidWorks document (`swLengthUnit_e`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum LengthUnit {
     /// Millimetres (`mm`, code 0).
     Millimetres,
@@ -45,6 +46,7 @@ pub enum LengthUnit {
 
 /// Cached model bounding sphere / envelope extracted from `moBBoxCenterData_c` (in metres).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct BoundingEnvelope {
     /// Centre point `[x, y, z]` in metres.
     pub center: [f64; 3],
@@ -54,6 +56,7 @@ pub struct BoundingEnvelope {
 
 /// An embedded virtual component stored inside an assembly document.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct VirtualComponent {
     /// Virtual component name.
     pub name: String,
@@ -65,6 +68,7 @@ pub struct VirtualComponent {
 
 /// Type of a SolidWorks document, inferred from the file extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum DocumentType {
     /// Part file (`.SLDPRT`).
     #[default]
@@ -80,6 +84,7 @@ pub enum DocumentType {
 /// All values are expressed in SI base units (metres, kilograms) and refer to
 /// the model's output coordinate system.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct MassProperties {
     /// Centre of gravity `[x, y, z]` in metres.
     pub center_of_gravity: [f64; 3],
@@ -98,6 +103,7 @@ pub struct MassProperties {
 
 /// One item in a weldment cut list.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct CutListItem {
     /// Feature name as stored in the file.
     pub name: String,
@@ -112,6 +118,7 @@ pub struct CutListItem {
 /// The [`Component::path`] field stores the original Windows path as written by
 /// SolidWorks and is not normalised to the host filesystem.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Component {
     /// Instance name within the assembly (e.g. `"Schraube-1"`).
     pub name: String,
@@ -152,6 +159,7 @@ impl Default for Component {
 
 /// A single SolidWorks configuration (part or assembly).
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Configuration {
     /// Human-readable configuration name; empty when not determinable.
     pub name: String,
@@ -164,6 +172,7 @@ pub struct Configuration {
     /// Precomputed mass properties, when stored by SolidWorks.
     pub mass_properties: Option<MassProperties>,
     /// Raw PNG bytes of the configuration preview thumbnail.
+    #[cfg_attr(feature = "serde", serde(skip_serializing))]
     pub preview_png: Vec<u8>,
     /// Cut-list items (weldment part files only).
     pub cut_list: Vec<CutListItem>,
@@ -173,6 +182,7 @@ pub struct Configuration {
 
 /// A model view placed on a drawing sheet.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct SheetView {
     /// View name as shown in the SolidWorks feature tree.
     pub name: String,
@@ -184,10 +194,12 @@ pub struct SheetView {
 
 /// A single sheet within a drawing document.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Sheet {
     /// Sheet name as shown in the SolidWorks tab bar.
     pub name: String,
     /// Raw PNG bytes of the sheet thumbnail.
+    #[cfg_attr(feature = "serde", serde(skip_serializing))]
     pub preview_png: Vec<u8>,
     /// All model views placed on this sheet.
     pub views: Vec<SheetView>,
@@ -195,6 +207,7 @@ pub struct Sheet {
 
 /// Top-level representation of a parsed SolidWorks document.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Document {
     /// Type of the document, derived from the file extension.
     pub doc_type: DocumentType,
@@ -203,8 +216,10 @@ pub struct Document {
     /// File-level custom properties shared across all configurations.
     pub global_properties: BTreeMap<String, String>,
     /// Raw PNG bytes of the document-level preview thumbnail.
+    #[cfg_attr(feature = "serde", serde(skip_serializing))]
     pub preview_png: Vec<u8>,
     /// Raw BMP/DIB bytes of the document-level preview thumbnail (if stored).
+    #[cfg_attr(feature = "serde", serde(skip_serializing))]
     pub preview_bmp: Vec<u8>,
     /// Linear length unit configured in the document, when determinable.
     pub length_unit: Option<LengthUnit>,

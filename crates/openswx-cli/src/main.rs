@@ -1,0 +1,250 @@
+//! Command-line interface for reading, dumping, and editing SolidWorks documents.
+
+#![forbid(unsafe_code)]
+
+mod commands;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand, ValueEnum};
+
+use crate::commands::{
+    PropertyTypeArg, run_dump, run_props_list, run_props_remove, run_props_set, run_refs_list,
+    run_refs_replace,
+};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "openswx",
+    version,
+    about = "Read, dump, and edit SolidWorks document metadata, custom properties, and references."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Dump full document metadata as JSON.
+    Dump {
+        /// Path to the SolidWorks file (.SLDPRT, .SLDASM, or .SLDDRW).
+        file: PathBuf,
+        /// Emit compact single-line JSON instead of pretty-printed JSON.
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Read or modify custom properties.
+    Props {
+        #[command(subcommand)]
+        action: PropsAction,
+    },
+    /// Inspect or replace external document references.
+    Refs {
+        #[command(subcommand)]
+        action: RefsAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PropsAction {
+    /// List global or configuration-specific custom properties.
+    List {
+        /// Path to the SolidWorks file.
+        file: PathBuf,
+        /// Configuration index (0-based). Omit for global file properties.
+        #[arg(long)]
+        config: Option<i32>,
+        /// Output as JSON instead of plain key=value lines.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set or update a custom property in a modern (2015+) SolidWorks file.
+    Set {
+        /// Path to the SolidWorks file.
+        file: PathBuf,
+        /// Property name.
+        name: String,
+        /// Property value.
+        value: String,
+        /// Configuration index (0-based). Omit to edit global file properties.
+        #[arg(long)]
+        config: Option<i32>,
+        /// Property value type.
+        #[arg(long = "type", value_enum, default_value_t = CliPropType::Text)]
+        prop_type: CliPropType,
+        /// Output file path. Defaults to overwriting the input file in place.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Remove a custom property from a modern (2015+) SolidWorks file.
+    Remove {
+        /// Path to the SolidWorks file.
+        file: PathBuf,
+        /// Property name to remove.
+        name: String,
+        /// Configuration index (0-based). Omit to edit global file properties.
+        #[arg(long)]
+        config: Option<i32>,
+        /// Output file path. Defaults to overwriting the input file in place.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RefsAction {
+    /// List all external document references found in the file.
+    List {
+        /// Path to the SolidWorks file.
+        file: PathBuf,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replace an external document path across all reference streams.
+    Replace {
+        /// Path to the SolidWorks file.
+        file: PathBuf,
+        /// Existing external Windows path to match (case-insensitively).
+        old_path: String,
+        /// Replacement Windows path.
+        new_path: String,
+        /// Output file path. Defaults to overwriting the input file in place.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Output replacement summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliPropType {
+    Text,
+    Int,
+    Float,
+    Bool,
+    Date,
+}
+
+impl From<CliPropType> for PropertyTypeArg {
+    fn from(value: CliPropType) -> Self {
+        match value {
+            CliPropType::Text => Self::Text,
+            CliPropType::Int => Self::Int,
+            CliPropType::Float => Self::Float,
+            CliPropType::Bool => Self::Bool,
+            CliPropType::Date => Self::Date,
+        }
+    }
+}
+
+fn dispatch(cli: Cli) -> Result<String, String> {
+    match cli.command {
+        Command::Dump { file, compact } => run_dump(&file, compact),
+        Command::Props { action } => match action {
+            PropsAction::List { file, config, json } => run_props_list(&file, config, json),
+            PropsAction::Set {
+                file,
+                name,
+                value,
+                config,
+                prop_type,
+                output,
+            } => run_props_set(
+                &file,
+                &name,
+                &value,
+                config,
+                prop_type.into(),
+                output.as_deref(),
+            ),
+            PropsAction::Remove {
+                file,
+                name,
+                config,
+                output,
+            } => run_props_remove(&file, &name, config, output.as_deref()),
+        },
+        Command::Refs { action } => match action {
+            RefsAction::List { file, json } => run_refs_list(&file, json),
+            RefsAction::Replace {
+                file,
+                old_path,
+                new_path,
+                output,
+                json,
+            } => run_refs_replace(&file, &old_path, &new_path, output.as_deref(), json),
+        },
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match dispatch(cli) {
+        Ok(output) => {
+            if !output.is_empty() {
+                println!("{output}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_dump_props_and_refs_subcommands() {
+        let cli = Cli::try_parse_from(["openswx", "dump", "part.SLDPRT", "--compact"]).unwrap();
+        assert!(matches!(cli.command, Command::Dump { compact: true, .. }));
+
+        let cli = Cli::try_parse_from([
+            "openswx",
+            "props",
+            "set",
+            "part.SLDPRT",
+            "Weight",
+            "12.5",
+            "--config",
+            "0",
+            "--type",
+            "float",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Props {
+                action: PropsAction::Set {
+                    config: Some(0),
+                    prop_type: CliPropType::Float,
+                    ..
+                }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "openswx",
+            "refs",
+            "replace",
+            "assy.SLDASM",
+            r"C:\Old.SLDPRT",
+            r"D:\New.SLDPRT",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Refs {
+                action: RefsAction::Replace { json: true, .. }
+            }
+        ));
+    }
+}

@@ -9,7 +9,12 @@ description = "Pure-Rust reader and editor for SolidWorks document metadata, con
 [lints]
 workspace = true
 
+[features]
+default = []
+serde = ["dep:serde"]
+
 [dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 roxmltree = "0.21"
+serde = { version = "1.0", features = ["derive"], optional = true }
 thiserror = "2.0"
