@@ -1,0 +1,18 @@
+name: Feature Request
+description: Suggest a new capability or API improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use Case
+      description: What problem are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired library API, BOM rule, or CLI behavior.
+    validations:
+      required: true

@@ -1,5 +1,10 @@
 # openswx-rs
 
+[![CI](https://github.com/schwitters/openswx-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/schwitters/openswx-rs/actions/workflows/ci.yml)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](https://github.com/rust-secure-code/safety-dance/)
+
 A pure-Rust, cross-platform replacement for the **SolidWorks DocumentManager** (`swdocumentmgr.dll`) with zero `unsafe` code (`#![forbid(unsafe_code)]`).
 
 `openswx-rs` reads and modifies SolidWorks parts (`.SLDPRT`), assemblies (`.SLDASM`), and drawings (`.SLDDRW`) directly on Linux and Windows — without requiring a SolidWorks installation or license key — and includes a TOML-configurable Bill of Materials (BOM) generator and a full-featured CLI.
@@ -12,7 +17,8 @@ A pure-Rust, cross-platform replacement for the **SolidWorks DocumentManager** (
 - **Legacy (Pre-2015) OLE2/CFB Read:** Supports CFB v3/v4 compound files, `__Zip`/`__ZLB` compressed streams, and binary Microsoft OLE Property Sets (OLEPS) for `SummaryInformation`, `DocumentSummaryInformation`, `ISolidWorksInformation`, and `Config-N-Properties`.
 - **Custom Properties (Global & Per-Configuration):** Read, insert, update, and remove typed custom properties (`Text`, `Integer`, `Float`, `Bool`, `Date`) while preserving SolidWorks formulas (`pid + 0x01000000`) and XML dictionary entries.
 - **Weldment Cut-Lists:** Read and edit cut-list item properties (`docProps/Config-N-Cutlist-Properties.xml`) using SolidWorks' `ModifiedByAPI="TRUE"` / `AddedByAPI="TRUE"` conventions.
-- **External Reference Replacement:** Update referenced Windows paths across `swXmlContents/COMPINSTANCETREE`, `swXmlContents/KeyWords`, `SwDocMgrTempStorage/ReplaceRef`, and `Header2` (including UTF-16LE length-prefix updates).
+- **External Reference Replacement:** Update referenced Windows paths across `swXmlContents/COMPINSTANCETREE`, `swXmlContents/KeyWords`, `SwDocMgrTempStorage/ReplaceRef`, `Header2`, `ModelHeader`, `DisplayLists`, `Definition`, `VBLists`, and `ISolidWorksInformation.xml` (verified in SolidWorks 2025 SP5 for both writable and read-only assemblies & drawings).
+- **3rd-Party Streams & Storage Stores:** Read, create, update, and remove SWDM-compatible `ThirdPty/<name>` streams and nested OLE2/CFB `ThirdPtyStore/ThirdPtySTGStore` storages (bi-directionally verified against `ISwDMDocument20`).
 - **Rich Metadata & Previews:** Configurations (including derived parent indices), mass properties (volume, area, mass, CoG, inertia), linear length units, bounding envelopes (`moBBoxCenterData_c`), PNG/BMP thumbnails, assembly transforms, and virtual components.
 - **Embedded Parasolid Stream Export:** Extracts raw inflated Parasolid (`PS\0\0`) streams without requiring a B-rep kernel.
 - **2D Drawing Geometry & SVG Export:** Reads cached drawing sheet views, display lists, tables, dimensions, balloons, and exports sheets to SVG.
@@ -385,7 +391,7 @@ cargo test --release --manifest-path testdata-runner/Cargo.toml
 
 Dual-licensed under either of:
 
-- **MIT License**
-- **Apache License, Version 2.0**
+- **[MIT License](LICENSE-MIT)**
+- **[Apache License, Version 2.0](LICENSE-APACHE)**
 
 at your option.

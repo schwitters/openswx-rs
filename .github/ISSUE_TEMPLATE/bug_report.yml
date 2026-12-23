@@ -1,0 +1,35 @@
+name: Bug Report
+description: Report a parsing, editing, BOM, or CLI issue
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: What happened vs. what you expected?
+    validations:
+      required: true
+  - type: input
+    id: sw_version
+    attributes:
+      label: SolidWorks File Version
+      placeholder: e.g. SolidWorks 2025 SP5 / Legacy OLE2 (2012)
+  - type: dropdown
+    id: file_type
+    attributes:
+      label: Document Type
+      options:
+        - ".SLDPRT (Part)"
+        - ".SLDASM (Assembly)"
+        - ".SLDDRW (Drawing)"
+        - "Multiple / BOM"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps / CLI Output
+      description: Command, Rust snippet, or error output
+      render: shell
+    validations:
+      required: true
