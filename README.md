@@ -393,6 +393,12 @@ Special thanks to the **[cadmpeg](https://github.com/cadmpeg/cadmpeg)** project 
 
 ---
 
+## Disclaimer
+
+`openswx-rs` is an independent open-source interoperability project and is **not** affiliated with, sponsored by, or endorsed by Dassault Systèmes SolidWorks Corporation. SOLIDWORKS and Parasolid are registered trademarks of their respective owners.
+
+---
+
 ## License
 
 Dual-licensed under either of:
