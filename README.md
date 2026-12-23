@@ -366,6 +366,8 @@ message = "Part number is required"
 | **SolidWorks Pre-2015 (Legacy OLE2 / CFB v3 & v4)** | Yes | No | Supports `__Zip`/`__ZLB` streams and binary OLEPS property sets. |
 | **ZIP/OPC (3DExperience)** | No | No | Explicitly rejected with `Error::UnsupportedFormat`. |
 
+> **Note:** Testing and verification have primarily been performed against **SolidWorks 2025** files (alongside a selection of older SolidWorks 2015+ and legacy OLE2 files). Feedback and bug reports for other SolidWorks versions are welcome.
+
 ---
 
 ## Development & Verification
