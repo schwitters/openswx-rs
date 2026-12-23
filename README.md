@@ -387,6 +387,12 @@ cargo test --release --manifest-path testdata-runner/Cargo.toml
 
 ---
 
+## Acknowledgments
+
+Special thanks to the **[cadmpeg](https://github.com/cadmpeg/cadmpeg)** project and its contributors for their pioneering open-source research into SolidWorks container formats, metadata streams, and binary structures, which provided invaluable insights and inspiration for `openswx-rs`.
+
+---
+
 ## License
 
 Dual-licensed under either of:
