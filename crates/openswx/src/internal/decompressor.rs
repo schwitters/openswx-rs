@@ -11,12 +11,10 @@ use crate::internal::byte_reader::read_u32_le_at;
 /// Maximum decompressed output size (128 MiB) to guard against zip bombs.
 pub(crate) const MAX_INFLATED_SIZE: usize = 128 * 1024 * 1024;
 
-const ZLB_HEADER_SIZE: usize = 24;
-const ZLB_UNCOMPRESSED_SIZE_OFFSET: usize = 16;
-const ZLB_COMPRESSED_SIZE_OFFSET: usize = 20;
-const ZLB_WRAPPER_MAGIC: [u8; 16] = [
-    0x23, 0x1D, 0xD5, 0x71, 0xDA, 0x81, 0x48, 0xA2, 0xA8, 0x58, 0x98, 0xB2, 0x1B, 0x89, 0xEF, 0x99,
-];
+/// Length of the marker preceding the frames of a ZLB block.
+const ZLB_MARKER_SIZE: usize = 16;
+/// Length of a ZLB frame header (`u32` uncompressed size + `u32` compressed size).
+const ZLB_FRAME_HEADER_SIZE: usize = 8;
 
 /// Result of inflating a zlib stream, including consumed input bytes.
 pub(crate) struct InflateZlibResult {
@@ -87,29 +85,41 @@ pub(crate) fn deflate_raw(uncompressed: &[u8]) -> Option<Vec<u8>> {
     encoder.finish().ok()
 }
 
-/// Decompresses a ZLB block (16-byte magic/hash + `u32` uncompressed size + `u32`
-/// compressed size + zlib or raw-deflate payload).
+/// Decompresses a ZLB block: a 16-byte marker followed by one or more frames, whose
+/// contents are concatenated.
+///
+/// Each frame holds a `u32` uncompressed size, a `u32` compressed size and a zlib or
+/// raw-deflate payload. A frame header with both sizes zero ends the block; it is
+/// optional. Returns `None` if any frame is truncated, corrupt or does not match its
+/// declared size.
 pub(crate) fn inflate_zlb(zlb_block: &[u8]) -> Option<Vec<u8>> {
-    if zlb_block.len() < ZLB_HEADER_SIZE {
+    let mut rest = zlb_block.get(ZLB_MARKER_SIZE..)?;
+    if rest.len() < ZLB_FRAME_HEADER_SIZE {
         return None;
     }
-    let usz = usize::try_from(read_u32_le_at(zlb_block, ZLB_UNCOMPRESSED_SIZE_OFFSET)?).ok()?;
-    let csz = usize::try_from(read_u32_le_at(zlb_block, ZLB_COMPRESSED_SIZE_OFFSET)?).ok()?;
-    if usz == 0 || csz == 0 {
-        return Some(Vec::new());
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let usz = usize::try_from(read_u32_le_at(rest, 0)?).ok()?;
+        let csz = usize::try_from(read_u32_le_at(rest, 4)?).ok()?;
+        if usz == 0 && csz == 0 {
+            break;
+        }
+        if usz == 0 || csz == 0 || usz > MAX_INFLATED_SIZE.checked_sub(out.len())? {
+            return None;
+        }
+        let end = ZLB_FRAME_HEADER_SIZE.checked_add(csz)?;
+        let payload = rest.get(ZLB_FRAME_HEADER_SIZE..end)?;
+        let frame = match inflate_zlib(payload, usz) {
+            Some(res) => res.data,
+            None => read_capped(DeflateDecoder::new(payload), usz)?,
+        };
+        if frame.len() != usz {
+            return None;
+        }
+        out.extend_from_slice(&frame);
+        rest = rest.get(end..)?;
     }
-    let end = ZLB_HEADER_SIZE.checked_add(csz)?;
-    let payload = zlb_block.get(ZLB_HEADER_SIZE..end)?;
-    if zlb_block.get(..16) == Some(ZLB_WRAPPER_MAGIC.as_slice())
-        && let Some(res) = inflate_zlib(payload, usz)
-    {
-        return Some(res.data);
-    }
-    if let Some(res) = inflate_zlib(payload, usz) {
-        return Some(res.data);
-    }
-    let decoder = DeflateDecoder::new(payload);
-    read_capped(decoder, usz)
+    Some(out)
 }
 
 #[cfg(test)]
@@ -167,5 +177,33 @@ mod tests {
         assert_eq!(inflate_zlb(&block).unwrap(), input);
         assert!(inflate_zlb(&block[..10]).is_none());
         assert!(inflate_zlb(&block[..block.len() - 1]).is_none());
+    }
+
+    fn push_zlb_frame(block: &mut Vec<u8>, data: &[u8]) {
+        let compressed = zlib_compress(data);
+        block.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+        block.extend_from_slice(&u32::try_from(compressed.len()).unwrap().to_le_bytes());
+        block.extend_from_slice(&compressed);
+    }
+
+    #[test]
+    fn inflate_zlb_concatenates_frames() {
+        let mut block = vec![0u8; 16];
+        push_zlb_frame(&mut block, b"first ");
+        push_zlb_frame(&mut block, b"second");
+        assert_eq!(inflate_zlb(&block).unwrap(), b"first second");
+        assert!(inflate_zlb(&block[..block.len() - 1]).is_none());
+
+        block.extend_from_slice(&[0u8; 8]);
+        assert_eq!(inflate_zlb(&block).unwrap(), b"first second");
+        assert_eq!(inflate_zlb(&[0u8; 24]).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn inflate_zlb_rejects_wrong_declared_size() {
+        let mut block = vec![0u8; 16];
+        push_zlb_frame(&mut block, b"payload");
+        block[16] = 6;
+        assert!(inflate_zlb(&block).is_none());
     }
 }
