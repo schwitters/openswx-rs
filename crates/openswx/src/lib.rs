@@ -26,6 +26,6 @@ pub use editor::{
 pub use error::{Error, Result};
 pub use svg_writer::{SvgOptions, write_sheet_svg};
 pub use types::{
-    BoundingEnvelope, Component, Configuration, CutListItem, Document, DocumentType,
-    IDENTITY_TRANSFORM, LengthUnit, MassProperties, Sheet, SheetView, VirtualComponent,
+    BoundingBox, Component, Configuration, CutListItem, Document, DocumentType, IDENTITY_TRANSFORM,
+    LengthUnit, MassProperties, Sheet, SheetView, VirtualComponent,
 };

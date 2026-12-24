@@ -1,15 +1,13 @@
-//! Extended SolidWorks metadata readers: length units, bounding envelope,
-//! BMP thumbnails, and assembly virtual components.
+//! Extended SolidWorks metadata readers: length units, BMP thumbnails, and assembly virtual components.
 
 use std::collections::BTreeSet;
 
 use roxmltree::{Document as XmlDocument, Node};
 
-use crate::internal::byte_reader::{read_f64_le_at, read_u16_le_at, read_u32_le_at};
+use crate::internal::byte_reader::{read_u16_le_at, read_u32_le_at};
 use crate::internal::stream_store::StreamMap;
-use crate::types::{BoundingEnvelope, Component, DocumentType, LengthUnit, VirtualComponent};
+use crate::types::{Component, DocumentType, LengthUnit, VirtualComponent};
 
-const BBOX_TOKEN: &[u8] = b"moBBoxCenterData_c";
 const LENGTH_UNIT_TOKEN: &[u8] = b"moLengthUserUnits_c";
 const MFC_UTF16_MARKER: [u8; 3] = [0xFF, 0xFE, 0xFF];
 
@@ -127,37 +125,6 @@ fn scan_length_user_units(payload: &[u8]) -> Option<String> {
     None
 }
 
-/// Extracts the model bounding envelope (`moBBoxCenterData_c`) in metres, if present.
-pub(crate) fn extract_bounding_envelope(streams: &StreamMap) -> Option<BoundingEnvelope> {
-    for payload in streams.values() {
-        let mut cursor = 0usize;
-        while let Some(offset) = find_subslice(payload, BBOX_TOKEN, cursor) {
-            cursor = offset.saturating_add(1);
-            let Some(start) = offset
-                .checked_add(BBOX_TOKEN.len())
-                .and_then(|o| o.checked_add(4))
-            else {
-                continue;
-            };
-            let (Some(cx), Some(cy), Some(cz), Some(r)) = (
-                read_f64_le_at(payload, start),
-                read_f64_le_at(payload, start.saturating_add(8)),
-                read_f64_le_at(payload, start.saturating_add(16)),
-                read_f64_le_at(payload, start.saturating_add(24)),
-            ) else {
-                continue;
-            };
-            if cx.is_finite() && cy.is_finite() && cz.is_finite() && r.is_finite() && r >= 0.0 {
-                return Some(BoundingEnvelope {
-                    center: [cx, cy, cz],
-                    radius: r,
-                });
-            }
-        }
-    }
-    None
-}
-
 /// Extracts a BMP/DIB preview thumbnail from the container streams, if present.
 pub(crate) fn extract_preview_bmp(streams: &StreamMap) -> Vec<u8> {
     for candidate in ["Preview", "PreviewBMP", "PreviewBitmap"] {
@@ -252,21 +219,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_units_bbox_bmp_and_virtual_components() {
+    fn extracts_units_bmp_and_virtual_components() {
         let mut streams = StreamMap::new();
         streams.insert(
             "docProps/ISolidWorksInformation.xml".to_owned(),
             b"<properties><SW_UnitsLinear>3</SW_UnitsLinear></properties>".to_vec(),
         );
-        let mut bbox_bytes = Vec::new();
-        bbox_bytes.extend_from_slice(BBOX_TOKEN);
-        bbox_bytes.extend_from_slice(&[0, 0, 0, 0]);
-        bbox_bytes.extend_from_slice(&1.0f64.to_le_bytes());
-        bbox_bytes.extend_from_slice(&2.0f64.to_le_bytes());
-        bbox_bytes.extend_from_slice(&3.0f64.to_le_bytes());
-        bbox_bytes.extend_from_slice(&0.5f64.to_le_bytes());
-        streams.insert("Contents/Config-0-Header".to_owned(), bbox_bytes);
-
         let mut dib = vec![0u8; 40];
         dib[4..8].copy_from_slice(&40u32.to_le_bytes());
         dib[18..20].copy_from_slice(&24u16.to_le_bytes());
@@ -277,9 +235,6 @@ mod tests {
         );
 
         assert_eq!(extract_length_unit(&streams), Some(LengthUnit::Inches));
-        let bbox = extract_bounding_envelope(&streams).unwrap();
-        assert_eq!(bbox.center, [1.0, 2.0, 3.0]);
-        assert_eq!(bbox.radius, 0.5);
         assert_eq!(extract_preview_bmp(&streams).len(), 40);
 
         let vcomps = discover_virtual_components(&streams, &[]);

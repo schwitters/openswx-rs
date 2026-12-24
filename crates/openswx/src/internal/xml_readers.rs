@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use roxmltree::{Document as XmlDocument, Node};
 
-use crate::types::{Component, CutListItem, MassProperties, Sheet, SheetView};
+use crate::types::{BoundingBox, Component, CutListItem, MassProperties, Sheet, SheetView};
 
 const VT_VALUE_TAGS: [&str; 10] = [
     "lpstr", "lpwstr", "i4", "i2", "ui4", "ui2", "r8", "bool", "date", "filetime",
@@ -299,9 +299,11 @@ fn parse_sw_reference(ref_node: Node<'_, '_>, lookup: &CompInstanceLookup) -> Co
     {
         comp.path.clone_from(path);
     }
-    comp.is_virtual = parse_bool_attr(ref_node.attribute("swIsVirtual"))
-        || comp.path.contains('^')
-        || comp.name.contains('^');
+    // Records without the attribute are recognised by their `Part^Assembly` name.
+    comp.is_virtual = match ref_node.attribute("swIsVirtualComponent") {
+        Some(value) => parse_bool_attr(Some(value)),
+        None => comp.path.contains('^') || comp.name.contains('^'),
+    };
     if comp.configuration_name.is_empty()
         && let Some(cfg_name) = lookup.model_config_names.get(model_ref)
     {
@@ -344,6 +346,32 @@ pub(crate) fn parse_components(xml_bytes: &[u8], config_index: i32) -> Vec<Compo
             .collect();
     }
     Vec::new()
+}
+
+/// Parses the bounding box of the document's own model for `config_index`.
+///
+/// Returns `None` if the box is absent or malformed.
+pub(crate) fn parse_bounding_box(xml_bytes: &[u8], config_index: i32) -> Option<BoundingBox> {
+    let doc = parse_xml(xml_bytes)?;
+    let root = doc.root_element();
+    // The first file entry is the document itself.
+    let own_file = child_by_name(child_by_name(root, "swHeader")?, "swFile")?.attribute("id")?;
+    let index = config_index.to_string();
+    let model = child_by_name(root, "swModelList")?.children().find(|n| {
+        n.tag_name().name() == "swModel"
+            && n.attribute("swConfigurationId") == Some(index.as_str())
+            && n.attribute("swFileRef") == Some(own_file)
+    })?;
+    let values: Vec<f64> = model
+        .attribute("swBoundingBox")?
+        .split_ascii_whitespace()
+        .map(|v| v.parse().ok().filter(|v: &f64| v.is_finite()))
+        .collect::<Option<_>>()?;
+    let [x0, y0, z0, x1, y1, z1] = <[f64; 6]>::try_from(values).ok()?;
+    (x0 <= x1 && y0 <= y1 && z0 <= z1).then_some(BoundingBox {
+        min: [x0, y0, z0],
+        max: [x1, y1, z1],
+    })
 }
 
 /// Extracts `(swConfigurationId -> swConfigurationName)` mappings from `COMPINSTANCETREE`.
@@ -483,5 +511,53 @@ mod tests {
         assert_eq!(sheets[0].views.len(), 1);
         assert_eq!(sheets[0].views[0].referenced_document, r"C:\A.SLDPRT");
         assert_eq!(sheets[0].views[0].referenced_configuration, "Default");
+    }
+
+    fn comp_tree(reference: &str, bounding_box: &str) -> String {
+        format!(
+            r#"<swSolidWorks><swHeader><swFile id="1" swPath="C:\A.SLDASM"/><swFile id="2" swPath="C:\P.SLDPRT"/></swHeader><swModelList>
+<swModel id="11" swFileRef="2" swConfigurationId="3" swBoundingBox="9 9 9 9 9 9"/>
+<swModel id="10" swFileRef="1" swConfigurationId="3" swBoundingBox="{bounding_box}"><swReference swSuppressed="NO" swModelRef="11" {reference}/></swModel>
+</swModelList></swSolidWorks>"#
+        )
+    }
+
+    #[test]
+    fn reads_virtual_component_attribute() {
+        for (reference, expected) in [
+            (r#"swName="P" swIsVirtualComponent="YES""#, true),
+            (r#"swName="P" swIsVirtualComponent="NO""#, false),
+            (r#"swName="P^A" swIsVirtualComponent="NO""#, false),
+            (r#"swName="P^A""#, true),
+            (r#"swName="P""#, false),
+        ] {
+            let comps = parse_components(comp_tree(reference, "").as_bytes(), 3);
+            assert_eq!(comps.len(), 1);
+            assert_eq!(comps[0].is_virtual, expected, "{reference}");
+        }
+    }
+
+    #[test]
+    fn reads_bounding_box_of_own_model() {
+        let parse =
+            |value, index| parse_bounding_box(comp_tree(r#"swName="P""#, value).as_bytes(), index);
+        assert_eq!(
+            parse("-0.5 0 1e-3 0.5 2 3.25", 3),
+            Some(BoundingBox {
+                min: [-0.5, 0.0, 1e-3],
+                max: [0.5, 2.0, 3.25],
+            })
+        );
+        assert_eq!(parse("-0.5 0 1e-3 0.5 2 3.25", 0), None);
+        for bad in [
+            "",
+            "1 2 3",
+            "0 0 0 1 1 1 1",
+            "0 0 0 1 x 1",
+            "0 0 0 1 nan 1",
+            "2 0 0 1 1 1",
+        ] {
+            assert_eq!(parse(bad, 3), None, "{bad}");
+        }
     }
 }

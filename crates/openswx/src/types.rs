@@ -44,14 +44,14 @@ pub enum LengthUnit {
     Unknown(i32),
 }
 
-/// Cached model bounding sphere / envelope extracted from `moBBoxCenterData_c` (in metres).
+/// Axis-aligned bounding box in metres.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
-pub struct BoundingEnvelope {
-    /// Centre point `[x, y, z]` in metres.
-    pub center: [f64; 3],
-    /// Enclosing radius in metres.
-    pub radius: f64,
+pub struct BoundingBox {
+    /// Lower corner `[x, y, z]`.
+    pub min: [f64; 3],
+    /// Upper corner `[x, y, z]`.
+    pub max: [f64; 3],
 }
 
 /// An embedded virtual component stored inside an assembly document.
@@ -171,6 +171,8 @@ pub struct Configuration {
     pub properties: BTreeMap<String, String>,
     /// Precomputed mass properties, when stored by SolidWorks.
     pub mass_properties: Option<MassProperties>,
+    /// Bounding box in model coordinates as of the last save (assembly files only).
+    pub bounding_box: Option<BoundingBox>,
     /// Raw PNG bytes of the configuration preview thumbnail.
     #[cfg_attr(feature = "serde", serde(skip_serializing))]
     pub preview_png: Vec<u8>,
@@ -223,8 +225,6 @@ pub struct Document {
     pub preview_bmp: Vec<u8>,
     /// Linear length unit configured in the document, when determinable.
     pub length_unit: Option<LengthUnit>,
-    /// Cached model bounding envelope in metres, when present.
-    pub bounding_envelope: Option<BoundingEnvelope>,
     /// Configurations ordered by ascending `Config-N` index.
     pub configurations: Vec<Configuration>,
     /// Embedded virtual components discovered in an assembly document.

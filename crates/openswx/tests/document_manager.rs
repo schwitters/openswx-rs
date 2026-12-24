@@ -294,18 +294,13 @@ fn parses_cutlist_virtual_components_bbox_and_bmp_preview() {
         <swFile id="1" swPath="Part1^Main.SLDPRT"/>
       </swHeader>
       <swModelList>
-        <swModel id="m0" swFileRef="0" swConfigurationId="0" swConfigurationName="Default">
-          <swReference swName="Part1^Main-1" swModelRef="m1" swIsVirtual="YES" swSuppressed="NO" swHidden="NO" swExcludeFromBOM="NO"/>
+        <swModel id="m0" swFileRef="0" swConfigurationId="0" swConfigurationName="Default" swBoundingBox="-2 -0.25 0 0.5 1 2.5">
+          <swReference swName="Part1^Main-1" swModelRef="m1" swIsVirtualComponent="YES" swSuppressed="NO" swHidden="NO" swExcludeFromBOM="NO"/>
         </swModel>
         <swModel id="m1" swFileRef="1" swConfigurationId="0" swConfigurationName="Default"/>
       </swModelList>
     </swSolidWorks>"#;
 
-    let mut bbox = Vec::new();
-    bbox.extend_from_slice(b"moBBoxCenterData_c\0\0\0\0");
-    for v in [0.5f64, -0.25, 1.0, 2.5] {
-        bbox.extend_from_slice(&v.to_le_bytes());
-    }
     let mut dib = vec![0u8; 40];
     dib[4..8].copy_from_slice(&40u32.to_le_bytes());
     dib[18..20].copy_from_slice(&24u16.to_le_bytes());
@@ -313,15 +308,14 @@ fn parses_cutlist_virtual_components_bbox_and_bmp_preview() {
     let container = build_modern_container(&[
         ("swXmlContents/COMPINSTANCETREE", comp_tree),
         ("docProps/Config-0-Cutlist-Properties.xml", cutlist),
-        ("Contents/Config-0-Header", &bbox),
         ("Preview", &dib),
     ]);
 
     let doc = SwxDocument::from_bytes(&container, DocumentType::Assembly).expect("parse assembly");
     assert_eq!(doc.preview_bmp().len(), 40);
-    let env = doc.bounding_envelope().expect("bbox");
-    assert_eq!(env.center, [0.5, -0.25, 1.0]);
-    assert_eq!(env.radius, 2.5);
+    let bbox = doc.configurations()[0].bounding_box.expect("bbox");
+    assert_eq!(bbox.min, [-2.0, -0.25, 0.0]);
+    assert_eq!(bbox.max, [0.5, 1.0, 2.5]);
     assert_eq!(doc.configurations()[0].cut_list.len(), 1);
     assert_eq!(doc.configurations()[0].cut_list[0].quantity, 4);
     assert!(doc.configurations()[0].components[0].is_virtual);

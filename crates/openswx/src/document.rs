@@ -8,8 +8,7 @@ use crate::drawing::{CachedSheetStreams, read_cached_sheet};
 use crate::error::{Error, Result};
 use crate::internal::cmgrhdr_reader::{CMgrHdr2Entry, parse_cmgrhdr2};
 use crate::internal::metadata_reader::{
-    discover_virtual_components, extract_bounding_envelope, extract_length_unit,
-    extract_preview_bmp,
+    discover_virtual_components, extract_length_unit, extract_preview_bmp,
 };
 use crate::internal::modern_parser::{
     is_modern_swx, is_zip_opc, parse_modern_metadata_only, read_single_modern_stream,
@@ -25,13 +24,13 @@ use crate::internal::third_party::{
     read_third_party_storage_store_from_bytes, read_third_party_stream_from_bytes,
 };
 use crate::internal::xml_readers::{
-    parse_components, parse_config_names, parse_core_xml, parse_cutlist_xml, parse_keywords_xml,
-    parse_mass_prop_string, parse_mass_properties, parse_property_xml, parse_sw_information,
+    parse_bounding_box, parse_components, parse_config_names, parse_core_xml, parse_cutlist_xml,
+    parse_keywords_xml, parse_mass_prop_string, parse_mass_properties, parse_property_xml,
+    parse_sw_information,
 };
 use crate::svg_writer::{SvgOptions, write_sheet_svg};
 use crate::types::{
-    BoundingEnvelope, Component, Configuration, Document, DocumentType, LengthUnit, Sheet,
-    VirtualComponent,
+    Component, Configuration, Document, DocumentType, LengthUnit, Sheet, VirtualComponent,
 };
 
 const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
@@ -89,7 +88,6 @@ impl SwxDocument {
             preview_png: get_preview_png(&streams, "PreviewPNG"),
             preview_bmp: extract_preview_bmp(&streams),
             length_unit: extract_length_unit(&streams),
-            bounding_envelope: extract_bounding_envelope(&streams),
             ..Document::default()
         };
 
@@ -173,12 +171,6 @@ impl SwxDocument {
     #[must_use]
     pub const fn length_unit(&self) -> Option<LengthUnit> {
         self.doc.length_unit
-    }
-
-    /// Returns the cached model bounding envelope in metres, when present.
-    #[must_use]
-    pub const fn bounding_envelope(&self) -> Option<BoundingEnvelope> {
-        self.doc.bounding_envelope
     }
 
     /// Returns embedded virtual components discovered in an assembly document.
@@ -720,6 +712,7 @@ fn build_configuration(
         let cit_span = get_stream(streams, "swXmlContents/COMPINSTANCETREE");
         if !cit_span.is_empty() {
             cfg.components = parse_components(cit_span, n);
+            cfg.bounding_box = parse_bounding_box(cit_span, n);
         }
     }
 
