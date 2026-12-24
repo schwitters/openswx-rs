@@ -183,7 +183,8 @@ enum CutlistAction {
         name: String,
         /// Property value.
         value: String,
-        /// Configuration index (0-based, defaults to 0).
+        /// Index of a configuration with the item (0-based, defaults to 0). The edit
+        /// applies to all configurations with the item.
         #[arg(long, default_value_t = 0)]
         config: i32,
         /// Property value type.
@@ -201,7 +202,8 @@ enum CutlistAction {
         item: String,
         /// Property name to remove.
         name: String,
-        /// Configuration index (0-based, defaults to 0).
+        /// Index of a configuration with the item (0-based, defaults to 0). The edit
+        /// applies to all configurations with the item.
         #[arg(long, default_value_t = 0)]
         config: i32,
         /// Output file path. Defaults to overwriting the input file in place.

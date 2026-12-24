@@ -158,6 +158,14 @@ pub(crate) fn parse_sw_information(xml_bytes: &[u8]) -> BTreeMap<String, String>
 }
 
 /// Parses `docProps/Config-N-Cutlist-Properties.xml`.
+/// Returns whether a cut-list property is marked as deleted. Document Manager
+/// keeps such elements until SolidWorks saves the file.
+pub(crate) fn is_deleted_property(property: Node<'_, '_>) -> bool {
+    property
+        .attribute("Deleted")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 pub(crate) fn parse_cutlist_xml(xml_bytes: &[u8]) -> Vec<CutListItem> {
     let Some(doc) = parse_xml(xml_bytes) else {
         return Vec::new();
@@ -180,7 +188,7 @@ pub(crate) fn parse_cutlist_xml(xml_bytes: &[u8]) -> Vec<CutListItem> {
             let Some(prop_name) = prop.attribute("Name") else {
                 continue;
             };
-            if prop_name.is_empty() {
+            if prop_name.is_empty() || is_deleted_property(prop) {
                 continue;
             }
             let value = trimmed_text(prop);

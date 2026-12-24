@@ -224,7 +224,7 @@ fn main() -> openswx::Result<()> {
     editor.set_global_property("PartNumber", "PN-4200")?;
     editor.set_configuration_property(0, "Revision", PropertyValue::Integer(2))?;
 
-    // Weldment cut-list properties
+    // Weldment cut-list properties (applies to all configurations with the item)
     editor.set_cutlist_property(0, "Tube<1>", "Coating", "Powder-Coated")?;
 
     // External reference replacement (assemblies & drawings)

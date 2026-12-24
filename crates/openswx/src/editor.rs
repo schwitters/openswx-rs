@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
-use crate::internal::cutlist_writer::{remove_cutlist_property_xml, upsert_cutlist_property_xml};
+use crate::internal::cutlist_writer::{
+    has_cutlist_item, remove_cutlist_property_xml, upsert_cutlist_property_xml,
+};
 use crate::internal::modern_writer::ModernEnvelope;
 use crate::internal::property_writer::{
     parse_typed_properties_xml, remove_property_xml, upsert_property_xml, validate_xml_text,
@@ -38,8 +40,11 @@ pub enum PropertyScope<'a> {
     /// Configuration-specific custom properties (`docProps/Config-<n>-Properties.xml`).
     Configuration(i32),
     /// Weldment cut-list item custom properties (`docProps/Config-<n>-Cutlist-Properties.xml`).
+    ///
+    /// Edits apply to all configurations with this item, see
+    /// [`SwxEditor::set_cutlist_property`].
     CutList {
-        /// Zero-based configuration index.
+        /// Zero-based index of a configuration that contains the item.
         configuration: i32,
         /// Exact cut-list feature name.
         item_name: &'a str,
@@ -229,7 +234,12 @@ impl SwxEditor {
     }
 
     /// Sets or adds custom property `prop_name` on weldment cut-list item `item_name`
-    /// in `docProps/Config-<config_index>-Cutlist-Properties.xml`.
+    /// of configuration `config_index`.
+    ///
+    /// The edit also applies to all other configurations with this item: they share
+    /// its properties in SolidWorks, which only reads the cut list of the active
+    /// configuration. SolidWorks restores values that it determines itself, such as
+    /// length, angles and quantity.
     ///
     /// # Errors
     /// Returns [`Error::InvalidArgument`] if `config_index < 0` or a name is empty,
@@ -242,24 +252,18 @@ impl SwxEditor {
         prop_name: &str,
         value: impl Into<PropertyValue>,
     ) -> Result<()> {
-        if config_index < 0 {
-            return Err(Error::InvalidArgument {
-                reason: format!("configuration index must be non-negative, got {config_index}"),
-            });
-        }
-        let stream_name = format!("docProps/Config-{config_index}-Cutlist-Properties.xml");
-        let existing = self
-            .envelope
-            .stream(&stream_name)
-            .ok_or_else(|| Error::NotFound {
-                reason: format!("cut-list stream '{stream_name}' not found"),
-            })?;
-        let updated = upsert_cutlist_property_xml(existing, item_name, prop_name, &value.into())?;
-        self.envelope.set_stream(&stream_name, updated)
+        let value = value.into();
+        self.edit_cutlists(config_index, item_name, |xml| {
+            upsert_cutlist_property_xml(xml, item_name, prop_name, &value).map(Some)
+        })?;
+        Ok(())
     }
 
     /// Removes custom property `prop_name` from weldment cut-list item `item_name`
-    /// in `docProps/Config-<config_index>-Cutlist-Properties.xml`.
+    /// of configuration `config_index` and all other configurations with this item.
+    ///
+    /// Properties known to the model stay in the XML with a mark, as SolidWorks
+    /// would keep them otherwise.
     ///
     /// Returns `Ok(true)` if the property existed and was removed, or `Ok(false)` if absent.
     ///
@@ -273,6 +277,19 @@ impl SwxEditor {
         item_name: &str,
         prop_name: &str,
     ) -> Result<bool> {
+        self.edit_cutlists(config_index, item_name, |xml| {
+            remove_cutlist_property_xml(xml, item_name, prop_name)
+        })
+    }
+
+    /// Applies `edit` to the cut list of `config_index` and to all others that contain
+    /// `item_name`. Returns whether anything changed. No stream changes on errors.
+    fn edit_cutlists(
+        &mut self,
+        config_index: i32,
+        item_name: &str,
+        edit: impl Fn(&[u8]) -> Result<Option<Vec<u8>>>,
+    ) -> Result<bool> {
         if config_index < 0 {
             return Err(Error::InvalidArgument {
                 reason: format!("configuration index must be non-negative, got {config_index}"),
@@ -285,11 +302,28 @@ impl SwxEditor {
             .ok_or_else(|| Error::NotFound {
                 reason: format!("cut-list stream '{stream_name}' not found"),
             })?;
-        let Some(updated) = remove_cutlist_property_xml(existing, item_name, prop_name)? else {
-            return Ok(false);
-        };
-        self.envelope.set_stream(&stream_name, updated)?;
-        Ok(true)
+        let mut edits = vec![(stream_name.clone(), edit(existing)?)];
+        for name in self.envelope.stream_names() {
+            if name == stream_name
+                || !name.starts_with("docProps/Config-")
+                || !name.ends_with("-Cutlist-Properties.xml")
+            {
+                continue;
+            }
+            if let Some(xml) = self.envelope.stream(name)
+                && has_cutlist_item(xml, item_name)?
+            {
+                edits.push((name.to_owned(), edit(xml)?));
+            }
+        }
+        let mut changed = false;
+        for (name, xml) in edits {
+            if let Some(xml) = xml {
+                self.envelope.set_stream(&name, xml)?;
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
 
     fn patch_binary_ref_stream(
@@ -669,6 +703,46 @@ mod tests {
     use super::*;
     use crate::document::SwxDocument;
     use crate::types::DocumentType;
+
+    #[test]
+    fn cutlist_edits_apply_to_all_configurations_with_the_item() {
+        let name = |n: i32| format!("docProps/Config-{n}-Cutlist-Properties.xml");
+        let cut_list = |item: &str| {
+            format!(
+                r#"<Configuration><Feature Name="{item}"><CustomProperty Name="No" Description="1" Type="Text">1</CustomProperty></Feature></Configuration>"#
+            )
+            .into_bytes()
+        };
+        let mut env = ModernEnvelope::new_synthetic();
+        for (n, item) in [(0, "Tube"), (1, "Plate"), (2, "Tube")] {
+            env.set_stream(&name(n), cut_list(item)).unwrap();
+        }
+        let mut editor = SwxEditor { envelope: env };
+        editor.set_cutlist_property(2, "Tube", "No", "8").unwrap();
+        assert_eq!(editor.stream(&name(0)), editor.stream(&name(2)));
+        assert!(
+            String::from_utf8_lossy(editor.stream(&name(0)).unwrap())
+                .contains(">8</CustomProperty>")
+        );
+        assert_eq!(editor.stream(&name(1)), Some(cut_list("Plate").as_slice()));
+        assert!(matches!(
+            editor.set_cutlist_property(1, "Tube", "No", "9"),
+            Err(Error::NotFound { .. })
+        ));
+
+        // An error in one configuration leaves the others unchanged.
+        let before = editor.stream(&name(0)).unwrap().to_vec();
+        let plate = editor.stream(&name(1)).unwrap().to_vec();
+        editor
+            .set_stream(&name(1), b"<Configuration>".to_vec())
+            .unwrap();
+        assert!(editor.remove_cutlist_property(2, "Tube", "No").is_err());
+        assert_eq!(editor.stream(&name(0)), Some(before.as_slice()));
+
+        editor.set_stream(&name(1), plate).unwrap();
+        assert!(editor.remove_cutlist_property(2, "Tube", "No").unwrap());
+        assert!(!editor.remove_cutlist_property(0, "Tube", "No").unwrap());
+    }
 
     #[test]
     fn editor_updates_properties_and_references_end_to_end() {
