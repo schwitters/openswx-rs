@@ -133,12 +133,12 @@ pub(crate) fn run_refs_list(file: &Path, json: bool) -> Result<String, String> {
     if json {
         return serde_json::to_string_pretty(&dump).map_err(|e| e.to_string());
     }
+    // ReplaceRef also has former paths. The current ones are in Header2.
     let mut all = BTreeSet::new();
     for path in dump
         .components
         .iter()
         .chain(&dump.drawing_views)
-        .chain(&dump.replacement_references)
         .chain(&dump.header_references)
     {
         all.insert(path.as_str());
@@ -158,6 +158,9 @@ pub(crate) fn run_refs_replace(
     let report = editor
         .replace_external_reference(old_path, new_path)
         .map_err(|e| e.to_string())?;
+    if report.total() == 0 {
+        return Err(format!("reference '{old_path}' not found"));
+    }
     let target = output.unwrap_or(file);
     editor.save(target).map_err(|e| e.to_string())?;
     if json {

@@ -17,20 +17,22 @@ use crate::internal::cutlist_writer::{
 };
 use crate::internal::modern_writer::ModernEnvelope;
 use crate::internal::property_writer::{
-    parse_typed_properties_xml, remove_property_xml, upsert_property_xml, validate_xml_text,
+    parse_typed_properties_xml, remove_property_xml, upsert_property_xml,
 };
 use crate::internal::reference_writer::{
-    replace_compinstancetree_path, replace_header2_path, replace_keywords_path,
+    Replacement, replace_binary_path, replace_compinstancetree_path, replace_keywords_path,
     replace_sw_information_path, upsert_replace_ref_stream,
 };
 use crate::internal::third_party::{
-    THIRD_PARTY_PREFIX, THIRD_PARTY_STORE_STREAM, decode_storage_store_blob,
-    encode_storage_store_blob, extract_store_from_map, store_names_from_map,
-    validate_third_party_name,
+    THIRD_PARTY_PREFIX, THIRD_PARTY_STORE_STREAM, decode_stores, encode_stores, find_store,
+    remove_store, set_store, stores_to_map, validate_third_party_name,
 };
 
 pub use crate::internal::property_writer::{PropertyValue, TypedProperty};
 pub use crate::internal::reference_writer::ReferenceReplacementReport;
+
+const HEADER_STREAM: &str = "Header2";
+const REPLACE_REF_STREAM: &str = "SwDocMgrTempStorage/ReplaceRef";
 
 /// Target scope for unified property edits on [`SwxEditor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,115 +328,88 @@ impl SwxEditor {
         Ok(changed)
     }
 
-    fn patch_binary_ref_stream(
-        &mut self,
-        stream_name: &str,
-        old_path: &str,
-        new_path: &str,
-    ) -> Result<usize> {
-        let Some(bytes) = self.envelope.stream(stream_name) else {
-            return Ok(0);
-        };
-        let (patched, hits) = replace_header2_path(bytes, old_path, new_path);
-        if hits > 0 {
-            self.envelope.set_stream(stream_name, patched)?;
-        }
-        Ok(hits)
-    }
-
-    /// Replaces external document references matching `old_path` (ASCII case-insensitively)
-    /// with `new_path` across XML, header, model-header, display-list, content-manager,
-    /// and `ReplaceRef` streams.
+    /// Replaces the path of a referenced part or assembly.
+    ///
+    /// `old_path` is compared with the paths in `Header2`, which SolidWorks uses to find the
+    /// documents, without regard to case (ASCII and Latin-1 letters). Without an exact match, a
+    /// reference with the same file name is used if there is only one. `new_path` is an absolute
+    /// Windows path of at most 254 characters with the same extension.
+    ///
+    /// The replacement is also recorded in `ReplaceRef`, so that SolidWorks updates the model
+    /// data, and made in the XML and binary streams that contain the path.
+    ///
+    /// Without such a reference nothing changes and the [`ReferenceReplacementReport::total`] of
+    /// the result is zero.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidArgument`] if `old_path` or `new_path` is empty.
+    /// Returns [`Error::InvalidArgument`] if a path is invalid or if several references have the
+    /// file name, and [`Error::InvalidFormat`] if `Header2` is missing or `ReplaceRef` is damaged.
+    /// The document is not changed then.
     pub fn replace_external_reference(
         &mut self,
         old_path: &str,
         new_path: &str,
     ) -> Result<ReferenceReplacementReport> {
-        if old_path.is_empty() || new_path.is_empty() {
-            return Err(Error::InvalidArgument {
-                reason: "reference paths must not be empty".to_owned(),
-            });
-        }
-        validate_xml_text("old_path", old_path)?;
-        validate_xml_text("new_path", new_path)?;
-        let mut report = ReferenceReplacementReport::default();
-
-        if let Some(bytes) = self.envelope.stream("swXmlContents/COMPINSTANCETREE") {
-            let (patched, hits) = replace_compinstancetree_path(bytes, old_path, new_path);
-            if hits > 0 {
-                self.envelope
-                    .set_stream("swXmlContents/COMPINSTANCETREE", patched)?;
-                report.compinstancetree_hits = hits;
-            }
-        }
-        if let Some(bytes) = self.envelope.stream("swXmlContents/KeyWords") {
-            let (patched, hits) = replace_keywords_path(bytes, old_path, new_path);
-            if hits > 0 {
-                self.envelope
-                    .set_stream("swXmlContents/KeyWords", patched)?;
-                report.keywords_hits = hits;
-            }
-        }
-        report.header2_hits = self.patch_binary_ref_stream("Header2", old_path, new_path)?;
-        let model_headers: Vec<String> = self
+        let header2 = self
             .envelope
-            .stream_names()
-            .into_iter()
-            .filter(|n| n.starts_with("Contents/Config-") && n.ends_with("-ModelHeader"))
-            .map(ToOwned::to_owned)
-            .collect();
-        for name in model_headers {
-            let hits = self.patch_binary_ref_stream(&name, old_path, new_path)?;
-            report.model_header_hits = report.model_header_hits.saturating_add(hits);
-        }
-        report.display_lists_hits =
-            self.patch_binary_ref_stream("Contents/DisplayLists", old_path, new_path)?;
-        report.doc_content_mgr_hits = self.patch_binary_ref_stream(
-            "SwDocContentMgr/SwDocContentMgrInfo",
-            old_path,
+            .stream(HEADER_STREAM)
+            .ok_or_else(|| Error::InvalidFormat {
+                reason: "the document has no Header2 stream".to_owned(),
+            })?;
+        let mut report = ReferenceReplacementReport::default();
+        let Some(replacement) = Replacement::resolve(header2, old_path, new_path)? else {
+            return Ok(report);
+        };
+        let stored_path = replacement.old_path.as_str();
+        // Prepare all streams before changing any of them.
+        let replace_ref = upsert_replace_ref_stream(
+            self.envelope.stream(REPLACE_REF_STREAM),
+            stored_path,
             new_path,
         )?;
-        report.definition_hits =
-            self.patch_binary_ref_stream("Contents/Definition", old_path, new_path)?;
-        report.vblists_hits =
-            self.patch_binary_ref_stream("Contents/VBLists", old_path, new_path)?;
-        if let Some(bytes) = self.envelope.stream("docProps/ISolidWorksInformation.xml") {
-            let (patched, hits) = replace_sw_information_path(bytes, old_path, new_path);
-            if hits > 0 {
-                self.envelope
-                    .set_stream("docProps/ISolidWorksInformation.xml", patched)?;
-                report.sw_info_hits = hits;
-            }
-        }
-        self.upsert_replace_ref(old_path, new_path, &mut report)?;
+        report.replace_ref_hits = 1;
 
-        Ok(report)
-    }
-
-    fn upsert_replace_ref(
-        &mut self,
-        old_path: &str,
-        new_path: &str,
-        report: &mut ReferenceReplacementReport,
-    ) -> Result<()> {
-        let existing_rr = self.envelope.stream("SwDocMgrTempStorage/ReplaceRef");
-        if existing_rr.is_some() || report.total() > 0 {
-            let (patched, hits) = upsert_replace_ref_stream(existing_rr, old_path, new_path);
-            if hits > 0 {
-                if patched.len() == 4 && patched == [0, 0, 0, 0] {
-                    self.envelope
-                        .remove_stream("SwDocMgrTempStorage/ReplaceRef");
-                } else {
-                    self.envelope
-                        .set_stream("SwDocMgrTempStorage/ReplaceRef", patched)?;
+        let mut edits = Vec::new();
+        for name in self.envelope.stream_names() {
+            let hit_count = match name {
+                "swXmlContents/COMPINSTANCETREE" => &mut report.compinstancetree_hits,
+                "swXmlContents/KeyWords" => &mut report.keywords_hits,
+                "docProps/ISolidWorksInformation.xml" => &mut report.sw_info_hits,
+                HEADER_STREAM => &mut report.header2_hits,
+                "Contents/DisplayLists" => &mut report.display_lists_hits,
+                "SwDocContentMgr/SwDocContentMgrInfo" => &mut report.doc_content_mgr_hits,
+                "Contents/Definition" => &mut report.definition_hits,
+                "Contents/VBLists" => &mut report.vblists_hits,
+                _ if name.starts_with("Contents/Config-") && name.ends_with("-ModelHeader") => {
+                    &mut report.model_header_hits
                 }
-                report.replace_ref_hits = hits;
+                _ => continue,
+            };
+            let bytes = self.envelope.stream(name).unwrap_or(&[]);
+            let (patched, hits) = match name {
+                "swXmlContents/COMPINSTANCETREE" => {
+                    replace_compinstancetree_path(bytes, &replacement)
+                }
+                "swXmlContents/KeyWords" => replace_keywords_path(bytes, &replacement),
+                "docProps/ISolidWorksInformation.xml" => {
+                    replace_sw_information_path(bytes, stored_path, new_path)
+                }
+                _ => replace_binary_path(bytes, stored_path, new_path),
+            };
+            if hits > 0 {
+                *hit_count = hit_count.saturating_add(hits);
+                edits.push((name.to_owned(), patched));
             }
         }
-        Ok(())
+        for (name, patched) in edits {
+            self.envelope.set_stream(&name, patched)?;
+        }
+        if replace_ref == [0; 4] {
+            self.envelope.remove_stream(REPLACE_REF_STREAM);
+        } else {
+            self.envelope.set_stream(REPLACE_REF_STREAM, replace_ref)?;
+        }
+        Ok(report)
     }
 
     /// Returns the uncompressed bytes of stream `name`, if present.
@@ -503,63 +478,47 @@ impl SwxEditor {
     /// # Errors
     /// Returns [`Error::InvalidFormat`] if an existing `ThirdPtySTGStore` stream is malformed.
     pub fn third_party_storage_store_names(&self) -> Result<Vec<String>> {
-        let Some(blob) = self.envelope.stream(THIRD_PARTY_STORE_STREAM) else {
-            return Ok(Vec::new());
-        };
-        let all = decode_storage_store_blob(blob)?;
-        Ok(store_names_from_map(&all))
+        let stores = decode_stores(self.envelope.stream(THIRD_PARTY_STORE_STREAM))?;
+        Ok(stores_to_map(&stores)?.into_keys().collect())
     }
 
     /// Reads all substreams belonging to 3rd-party storage `store_name`
     /// (`ISwDMDocument.Get3rdPartyStorageStore`) as relative paths (`"SubA"`, `"Nested/SubB"`).
+    /// A key that ends with `/` stands for an empty storage.
+    ///
+    /// Like SolidWorks, this ignores the case of `store_name`.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidArgument`] if `store_name` is invalid, or
-    /// [`Error::InvalidFormat`] if `ThirdPtySTGStore` is malformed.
+    /// Returns [`Error::InvalidFormat`] if `ThirdPtySTGStore` is malformed.
     pub fn third_party_storage_store(
         &self,
         store_name: &str,
     ) -> Result<Option<BTreeMap<String, Vec<u8>>>> {
-        validate_third_party_name(store_name)?;
-        let Some(blob) = self.envelope.stream(THIRD_PARTY_STORE_STREAM) else {
-            return Ok(None);
-        };
-        let all = decode_storage_store_blob(blob)?;
-        Ok(extract_store_from_map(&all, store_name))
+        let stores = decode_stores(self.envelope.stream(THIRD_PARTY_STORE_STREAM))?;
+        Ok(find_store(&stores_to_map(&stores)?, store_name).cloned())
     }
 
     /// Creates or replaces 3rd-party storage `store_name` inside `ThirdPtyStore/ThirdPtySTGStore`,
     /// matching `ISwDMDocument.Get3rdPartyStorageStore(store_name, true)`.
     ///
     /// Keys in `entries` are relative paths inside `store_name` (e.g. `"SubA"`, `"Nested/SubB"`).
+    /// A key that ends with `/` creates an empty storage. Each name has 1 to 31 ASCII or Latin-1
+    /// characters except `/`, `\`, `:`, `!` and `ÿ`; names that differ only in case are the same.
     /// Other stores inside `ThirdPtySTGStore` are preserved.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidArgument`] if `store_name`, `entries` (empty), or any relative
-    /// path is invalid, [`Error::InvalidFormat`] if an existing `ThirdPtySTGStore` is malformed,
-    /// or [`Error::ResourceLimit`] if the embedded CFB exceeds limits.
+    /// Returns [`Error::InvalidArgument`] if a name is invalid or used twice,
+    /// [`Error::InvalidFormat`] if an existing `ThirdPtySTGStore` is malformed, or
+    /// [`Error::ResourceLimit`] if the stores exceed 2 GiB.
     pub fn set_third_party_storage_store(
         &mut self,
         store_name: &str,
         entries: BTreeMap<String, Vec<u8>>,
     ) -> Result<()> {
-        validate_third_party_name(store_name)?;
-        if entries.is_empty() {
-            return Err(Error::InvalidArgument {
-                reason: "3rd-party storage store must contain at least one stream".to_owned(),
-            });
-        }
-        let mut all = match self.envelope.stream(THIRD_PARTY_STORE_STREAM) {
-            Some(blob) => decode_storage_store_blob(blob)?,
-            None => BTreeMap::new(),
-        };
-        let prefix = format!("{store_name}/");
-        all.retain(|k, _| !k.starts_with(&prefix));
-        for (rel_path, data) in entries {
-            all.insert(format!("{prefix}{rel_path}"), data);
-        }
-        let encoded = encode_storage_store_blob(&all)?;
-        self.envelope.set_stream(THIRD_PARTY_STORE_STREAM, encoded)
+        let mut stores = decode_stores(self.envelope.stream(THIRD_PARTY_STORE_STREAM))?;
+        set_store(&mut stores, store_name, entries)?;
+        self.envelope
+            .set_stream(THIRD_PARTY_STORE_STREAM, encode_stores(&stores)?)
     }
 
     /// Removes 3rd-party storage `store_name` from `ThirdPtyStore/ThirdPtySTGStore`,
@@ -568,27 +527,14 @@ impl SwxEditor {
     /// Returns `Ok(true)` if the store existed and was removed, or `Ok(false)` if absent.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidArgument`] if `store_name` is invalid, or
-    /// [`Error::InvalidFormat`] if `ThirdPtySTGStore` is malformed.
+    /// Returns [`Error::InvalidFormat`] if `ThirdPtySTGStore` is malformed.
     pub fn remove_third_party_storage_store(&mut self, store_name: &str) -> Result<bool> {
-        validate_third_party_name(store_name)?;
-        let Some(blob) = self.envelope.stream(THIRD_PARTY_STORE_STREAM) else {
-            return Ok(false);
-        };
-        let mut all = decode_storage_store_blob(blob)?;
-        let prefix = format!("{store_name}/");
-        let before = all.len();
-        all.retain(|k, _| !k.starts_with(&prefix));
-        if all.len() == before {
+        let mut stores = decode_stores(self.envelope.stream(THIRD_PARTY_STORE_STREAM))?;
+        if !remove_store(&mut stores, store_name)? {
             return Ok(false);
         }
-        if all.is_empty() {
-            self.envelope.remove_stream(THIRD_PARTY_STORE_STREAM);
-        } else {
-            let encoded = encode_storage_store_blob(&all)?;
-            self.envelope
-                .set_stream(THIRD_PARTY_STORE_STREAM, encoded)?;
-        }
+        self.envelope
+            .set_stream(THIRD_PARTY_STORE_STREAM, encode_stores(&stores)?)?;
         Ok(true)
     }
 
@@ -767,18 +713,29 @@ mod tests {
         )
         .unwrap();
 
+        let path = r"C:\Parts\Bolt.SLDPRT";
+        let mut header = vec![0xFF, 0xFE, 0xFF, u8::try_from(path.len()).unwrap()];
+        header.extend(path.encode_utf16().flat_map(u16::to_le_bytes));
+        env.set_stream("Header2", header).unwrap();
+
         let original_bytes = env.to_bytes().unwrap();
         let mut editor = SwxEditor::from_bytes(&original_bytes).unwrap();
         editor.set_global_property("Author", "Alice").unwrap();
         editor
             .set_configuration_property(0, "PartNumber", "PN-100")
             .unwrap();
+        let unknown = editor
+            .replace_external_reference(r"C:\Parts\Nut.SLDPRT", r"D:\Vault\Nut.SLDPRT")
+            .unwrap();
+        assert_eq!(unknown.total(), 0);
+        assert_eq!(editor.stream(REPLACE_REF_STREAM), None);
         let report = editor
             .replace_external_reference(r"C:\Parts\Bolt.SLDPRT", r"D:\Vault\Bolt_RevB.SLDPRT")
             .unwrap();
         assert_eq!(report.compinstancetree_hits, 1);
         assert_eq!(report.replace_ref_hits, 1);
-        assert_eq!(report.total(), 2);
+        assert_eq!(report.header2_hits, 1);
+        assert_eq!(report.total(), 3);
 
         let saved = editor.to_bytes().unwrap();
         let doc = SwxDocument::from_bytes(&saved, DocumentType::Assembly).unwrap();

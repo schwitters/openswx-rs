@@ -83,8 +83,12 @@ fn openswx_bin() -> &'static str {
 }
 
 fn create_test_assembly(assy_path: &Path) {
+    let part = r"C:\Parts\Pin.SLDPRT";
+    let mut header2 = vec![0xFF, 0xFE, 0xFF, u8::try_from(part.len()).expect("len")];
+    header2.extend(part.encode_utf16().flat_map(u16::to_le_bytes));
     let bytes = build_synthetic_swx(&[
         ("_MO_VERSION_15000/Header", b"v15"),
+        ("Header2", &header2),
         (
             "swXmlContents/COMPINSTANCETREE",
             br#"<swSolidWorks>
@@ -166,6 +170,23 @@ fn cli_dump_props_and_refs_end_to_end() {
     assert_eq!(cfgs_json[0]["index"], 0);
     assert_eq!(cfgs_json[0]["name"], "Default");
     assert_eq!(cfgs_json[0]["component_count"], 1);
+}
+
+#[test]
+fn cli_refs_replace_fails_for_unknown_reference() {
+    let tmp = TempDirGuard::new("unknown_ref");
+    let assy_path = tmp.path().join("Top.SLDASM");
+    create_test_assembly(&assy_path);
+    let unknown_path = tmp.path().join("Unknown.SLDASM");
+    let status = Command::new(openswx_bin())
+        .args(["refs", "replace"])
+        .arg(&assy_path)
+        .args([r"C:\Parts\Nut.SLDPRT", r"D:\Vault\Nut.SLDPRT", "-o"])
+        .arg(&unknown_path)
+        .status()
+        .expect("run refs replace");
+    assert!(!status.success());
+    assert!(!unknown_path.exists());
 }
 
 #[test]

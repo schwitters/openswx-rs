@@ -220,15 +220,14 @@ fn replaces_drawing_references_across_keywords_replaceref_and_header2() {
         "\x01\x02<Keywords><Sheet Type=\"Sheet\" Name=\"Sheet1\"><View Name=\"View1\" Description=\"Default\">{old_path}</View></Sheet></Keywords>"
     );
 
-    let mut replace_ref = Vec::new();
-    replace_ref.extend_from_slice(&[0xFF, 0xFE, 0xFF, u8::try_from(old_path.len()).expect("len")]);
-    replace_ref.extend_from_slice(&encode_utf16_le(old_path));
-    replace_ref.extend_from_slice(&[0, 0]);
-
-    let mut header2 = Vec::new();
-    header2.extend_from_slice(&u32::try_from(old_path.len()).expect("len").to_le_bytes());
-    header2.extend_from_slice(&encode_utf16_le(old_path));
-    header2.extend_from_slice(&[0, 0]);
+    let mfc = |path: &str| {
+        let mut out = vec![0xFF, 0xFE, 0xFF, u8::try_from(path.len()).expect("len")];
+        out.extend_from_slice(&encode_utf16_le(path));
+        out
+    };
+    // SolidWorks stores references as pairs of identical paths.
+    let replace_ref = [vec![1, 0, 0, 0], mfc(old_path), mfc(old_path)].concat();
+    let header2 = [vec![0x41, 0x83], mfc(old_path), vec![0, 0]].concat();
 
     let container = build_modern_container(&[
         ("swXmlContents/KeyWords", keywords.as_bytes()),
@@ -249,7 +248,10 @@ fn replaces_drawing_references_across_keywords_replaceref_and_header2() {
     let doc = SwxDocument::from_bytes(&updated, DocumentType::Drawing).expect("parse drawing");
     assert_eq!(doc.sheets().len(), 1);
     assert_eq!(doc.sheets()[0].views[0].referenced_document, new_path);
-    assert_eq!(doc.doc().replacement_references, vec![new_path.to_owned()]);
+    assert_eq!(
+        doc.doc().replacement_references,
+        vec![old_path.to_owned(), new_path.to_owned()]
+    );
     assert_eq!(doc.doc().header_references, vec![new_path.to_owned()]);
 }
 

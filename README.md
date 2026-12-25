@@ -17,8 +17,8 @@ A pure-Rust, cross-platform replacement for the **SolidWorks DocumentManager** (
 - **Legacy (Pre-2015) OLE2/CFB Read:** Supports CFB v3/v4 compound files, `__Zip`/`__ZLB` compressed streams, and binary Microsoft OLE Property Sets (OLEPS) for `SummaryInformation`, `DocumentSummaryInformation`, `ISolidWorksInformation`, and `Config-N-Properties`.
 - **Custom Properties (Global & Per-Configuration):** Read, insert, update, and remove typed custom properties (`Text`, `Integer`, `Float`, `Bool`, `Date`) while preserving SolidWorks formulas (`pid + 0x01000000`) and XML dictionary entries.
 - **Weldment Cut-Lists:** Read and edit cut-list item properties (`docProps/Config-N-Cutlist-Properties.xml`) using SolidWorks' `ModifiedByAPI="TRUE"` / `AddedByAPI="TRUE"` conventions.
-- **External Reference Replacement:** Update referenced Windows paths across `swXmlContents/COMPINSTANCETREE`, `swXmlContents/KeyWords`, `SwDocMgrTempStorage/ReplaceRef`, `Header2`, `ModelHeader`, `DisplayLists`, `Definition`, `VBLists`, and `ISolidWorksInformation.xml` (verified in SolidWorks 2025 SP5 for both writable and read-only assemblies & drawings).
-- **3rd-Party Streams & Storage Stores:** Read, create, update, and remove SWDM-compatible `ThirdPty/<name>` streams and nested OLE2/CFB `ThirdPtyStore/ThirdPtySTGStore` storages (bi-directionally verified against `ISwDMDocument20`).
+- **External Reference Replacement:** Replace the path of a referenced part or assembly in `Header2` and `SwDocMgrTempStorage/ReplaceRef`, like the SolidWorks Document Manager, and in the XML and binary streams with copies of the path. The old path must be a reference of the document (full path, or file name if unique); the new one must be an absolute Windows path with the same extension and at most 254 characters.
+- **3rd-Party Streams & Storage Stores:** Read, create, update, and remove `ThirdPty/<name>` streams and the OLE2/CFB storages in `ThirdPtyStore/ThirdPtySTGStore`, compatible with SolidWorks and the Document Manager. Stores of other add-ins are kept unchanged. Names in stores ignore case and may contain Latin-1 letters.
 - **Rich Metadata & Previews:** Configurations (including derived parent indices), mass properties (volume, area, mass, CoG, inertia), linear length units, assembly bounding boxes, PNG/BMP thumbnails, assembly transforms, and virtual components.
 - **Embedded Parasolid Stream Export:** Extracts raw inflated Parasolid (`PS\0\0`) streams without requiring a B-rep kernel.
 - **2D Drawing Geometry & SVG Export:** Reads cached drawing sheet views, display lists, tables, dimensions, balloons, and exports sheets to SVG.
@@ -131,10 +131,10 @@ openswx cutlist remove weldment_edited.SLDPRT "Profil-Rohr, S355J2H<1>" Coating
 ### 5. Inspect and Replace External References
 
 ```bash
-# List all referenced documents (components, drawing views, ReplaceRef, Header2)
+# List all referenced documents (--json also lists former paths from ReplaceRef)
 openswx refs list top_assembly.SLDASM --json
 
-# Replace a Windows path case-insensitively across all reference streams
+# Replace the path of a referenced document (fails if there is no such reference)
 openswx refs replace top_assembly.SLDASM \
   'C:\OldVault\Bolt.SLDPRT' \
   'D:\NewVault\Bolt_RevB.SLDPRT' \

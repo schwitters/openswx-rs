@@ -1,14 +1,20 @@
 //! External reference replacement across SolidWorks XML and binary streams.
 //!
-//! Supports updating Windows document paths in:
+//! SolidWorks finds referenced documents through the paths in `Header2`.
+//! `SwDocMgrTempStorage/ReplaceRef` tells it to update the paths in the model data.
+//! The other streams are updated for readers of the file:
 //! - `swXmlContents/COMPINSTANCETREE` (`swPath="..."` attributes)
 //! - `swXmlContents/KeyWords` (`<View ...>path</View>` text nodes)
-//! - `SwDocMgrTempStorage/ReplaceRef` and `Header2` (UTF-16LE binary paths)
+//! - `docProps/ISolidWorksInformation.xml` and other binary streams
 
 use roxmltree::Document as XmlDocument;
 
+use crate::error::{Error, Result};
 use crate::internal::byte_reader::{read_u16_le_at, read_u32_le_at};
-use crate::internal::property_writer::push_xml_escaped;
+use crate::internal::property_writer::{push_xml_escaped, validate_xml_text};
+
+/// Longer strings have a different length field, which `SolidWorks` was never seen to write.
+const MAX_PATH_UNITS: usize = 254;
 
 /// Summary of how many external reference occurrences were replaced per stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -53,113 +59,218 @@ impl ReferenceReplacementReport {
     }
 }
 
-/// Replaces `swPath="..."` attribute values matching `old_path` (ASCII case-insensitively)
-/// in `swXmlContents/COMPINSTANCETREE`, preserving all other bytes unchanged.
+/// A checked replacement of one reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Replacement<'a> {
+    /// Path as stored in `Header2`.
+    pub(crate) old_path: String,
+    pub(crate) new_path: &'a str,
+    /// Whether no other reference has the file name of `old_path`.
+    pub(crate) has_unique_name: bool,
+}
+
+impl<'a> Replacement<'a> {
+    /// Finds the reference in `Header2`. `old_path` is compared without regard to case;
+    /// without an exact match, a reference with the same file name is used.
+    ///
+    /// Returns `None` if there is no such reference.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] if `new_path` is not a valid path, if the extensions
+    /// differ, or if several references have the file name.
+    pub(crate) fn resolve(
+        header2: &[u8],
+        old_path: &str,
+        new_path: &'a str,
+    ) -> Result<Option<Self>> {
+        validate_new_path(new_path)?;
+        if !same_text(file_extension(old_path), file_extension(new_path)) {
+            return Err(Error::InvalidArgument {
+                reason: "old and new path must have the same extension".to_owned(),
+            });
+        }
+        let mut references: Vec<String> = Vec::new();
+        for path in model_paths(header2) {
+            if !references.iter().any(|known| same_text(known, &path)) {
+                references.push(path);
+            }
+        }
+        let same_name: Vec<&String> = references
+            .iter()
+            .filter(|path| same_text(windows_file_name(path), windows_file_name(old_path)))
+            .collect();
+        let has_unique_name = same_name.len() == 1;
+        let exact = same_name.iter().find(|path| same_text(path, old_path));
+        let stored = match (exact, same_name.first()) {
+            (Some(path), _) => path,
+            (None, None) => return Ok(None),
+            (None, Some(path)) if has_unique_name => path,
+            (None, Some(_)) => {
+                return Err(Error::InvalidArgument {
+                    reason: format!(
+                        "several references have the file name '{}'",
+                        windows_file_name(old_path)
+                    ),
+                });
+            }
+        };
+        Ok(Some(Self {
+            old_path: (*stored).clone(),
+            new_path,
+            has_unique_name,
+        }))
+    }
+
+    /// Returns the replacement for a path or bare file name in an XML stream. Its folder can
+    /// differ from that in `Header2`.
+    fn for_xml(&self, value: &str) -> Option<&'a str> {
+        let name = windows_file_name(value);
+        let matches = if self.has_unique_name {
+            same_text(name, windows_file_name(&self.old_path))
+        } else {
+            same_text(value, &self.old_path)
+        };
+        matches.then(|| {
+            if name.len() == value.len() {
+                windows_file_name(self.new_path)
+            } else {
+                self.new_path
+            }
+        })
+    }
+}
+
+fn validate_new_path(path: &str) -> Result<()> {
+    validate_xml_text("new_path", path)?;
+    let mut chars = path.chars();
+    let has_drive =
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && path.get(1..3) == Some(r":\");
+    // The colon after the drive letter is the only one allowed.
+    let rest = if has_drive {
+        path.get(2..).unwrap_or("")
+    } else {
+        path
+    };
+    if !is_model_path(path)
+        || path.encode_utf16().count() > MAX_PATH_UNITS
+        || rest.contains(['/', '"', '<', '>', '|', '?', '*', ':', '\t', '\r', '\n'])
+    {
+        return Err(Error::InvalidArgument {
+            reason: format!(
+                "'{path}' is not an absolute Windows path of a part or assembly with at most \
+                 {MAX_PATH_UNITS} characters"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Returns `true` for absolute paths of parts and assemblies.
+fn is_model_path(path: &str) -> bool {
+    let absolute = path.starts_with(r"\\")
+        || (path.starts_with(|c: char| c.is_ascii_alphabetic()) && path.get(1..3) == Some(r":\"));
+    let extension = file_extension(path);
+    absolute
+        && windows_file_name(path).len() > extension.len()
+        && (extension.eq_ignore_ascii_case(".sldprt") || extension.eq_ignore_ascii_case(".sldasm"))
+}
+
+/// Returns the paths of parts and assemblies among the MFC strings of a stream.
+fn model_paths(data: &[u8]) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < data.len() {
+        if let Some((text, consumed)) = read_mfc_cstring(data, cursor)
+            && is_model_path(&text)
+        {
+            paths.push(text);
+            cursor = cursor.saturating_add(consumed);
+        } else {
+            cursor = cursor.saturating_add(1);
+        }
+    }
+    paths
+}
+
+/// Compares without regard to the case of ASCII and Latin-1 letters.
+fn same_text(a: &str, b: &str) -> bool {
+    a.chars().map(fold_char).eq(b.chars().map(fold_char))
+}
+
+fn fold_char(c: char) -> char {
+    match c {
+        'A'..='Z' | 'À'..='Ö' | 'Ø'..='Þ' => c.to_lowercase().next().unwrap_or(c),
+        _ => c,
+    }
+}
+
+/// Replaces `swPath="..."` attributes of files in `swXmlContents/COMPINSTANCETREE`.
 pub(crate) fn replace_compinstancetree_path(
     xml_bytes: &[u8],
-    old_path: &str,
-    new_path: &str,
+    replacement: &Replacement<'_>,
 ) -> (Vec<u8>, usize) {
     let Ok(text) = std::str::from_utf8(xml_bytes) else {
         return (xml_bytes.to_vec(), 0);
     };
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-    let mut hits = 0usize;
     let needle = "swPath=\"";
-
-    while let Some(tail) = text.get(cursor..) {
-        let Some(rel) = tail.find(needle) else {
-            out.push_str(tail);
-            break;
-        };
-        let val_start = cursor.saturating_add(rel).saturating_add(needle.len());
-        let Some(after_open) = text.get(val_start..) else {
-            out.push_str(tail);
-            break;
-        };
-        let Some(rel_end) = after_open.find('"') else {
-            out.push_str(tail);
-            break;
-        };
-        let val_end = val_start.saturating_add(rel_end);
-        let prefix = text.get(cursor..val_start).unwrap_or("");
-        let current_val = text.get(val_start..val_end).unwrap_or("");
-        out.push_str(prefix);
-
-        if unescape_xml_basic(current_val).eq_ignore_ascii_case(old_path) {
-            push_xml_escaped(&mut out, new_path);
+    let mut out = String::with_capacity(text.len());
+    let mut hits = 0usize;
+    let mut parts = text.split(needle);
+    out.push_str(parts.next().unwrap_or(""));
+    for part in parts {
+        out.push_str(needle);
+        if let Some((value, rest)) = part.split_once('"')
+            && let Some(new_value) = replacement.for_xml(&unescape_xml_basic(value))
+        {
+            push_xml_escaped(&mut out, new_value);
+            out.push('"');
+            out.push_str(rest);
             hits = hits.saturating_add(1);
         } else {
-            out.push_str(current_val);
+            out.push_str(part);
         }
-        cursor = val_end;
     }
-
     (out.into_bytes(), hits)
 }
 
-/// Replaces `<View>...</View>` text nodes matching `old_path` (ASCII case-insensitively)
-/// in `swXmlContents/KeyWords`, preserving any leading binary prefix bytes before `<`.
+/// Replaces `<View>...</View>` text nodes in `swXmlContents/KeyWords`, preserving any leading
+/// binary prefix bytes before `<`.
 pub(crate) fn replace_keywords_path(
     stream_bytes: &[u8],
-    old_path: &str,
-    new_path: &str,
+    replacement: &Replacement<'_>,
 ) -> (Vec<u8>, usize) {
-    let Some(xml_offset) = stream_bytes.iter().position(|&b| b == b'<') else {
-        return (stream_bytes.to_vec(), 0);
+    let unchanged = || (stream_bytes.to_vec(), 0);
+    let Some((prefix, xml)) = stream_bytes
+        .iter()
+        .position(|&b| b == b'<')
+        .and_then(|offset| stream_bytes.split_at_checked(offset))
+    else {
+        return unchanged();
     };
-    let prefix = stream_bytes.get(..xml_offset).unwrap_or(&[]);
-    let xml_slice = stream_bytes.get(xml_offset..).unwrap_or(&[]);
-    let Ok(text) = std::str::from_utf8(xml_slice) else {
-        return (stream_bytes.to_vec(), 0);
+    let Ok(text) = std::str::from_utf8(xml) else {
+        return unchanged();
     };
     let Ok(doc) = XmlDocument::parse(text) else {
-        return (stream_bytes.to_vec(), 0);
+        return unchanged();
     };
-
-    let old_bare = windows_file_name(old_path);
-    let new_bare = windows_file_name(new_path);
-    let old_has_dir = old_bare.len() < old_path.len();
-
-    let mut replacements: Vec<(std::ops::Range<usize>, &str)> = Vec::new();
-    for node in doc.descendants() {
-        if node.is_element() && node.tag_name().name() == "View" {
-            for child in node.children().filter(|c| c.is_text()) {
-                let Some(t) = child.text() else {
-                    continue;
-                };
-                let trimmed = t.trim();
-                if trimmed.eq_ignore_ascii_case(old_path) {
-                    replacements.push((child.range(), new_path));
-                } else if old_has_dir
-                    && !old_bare.is_empty()
-                    && !new_bare.is_empty()
-                    && trimmed.eq_ignore_ascii_case(old_bare)
-                {
-                    replacements.push((child.range(), new_bare));
-                }
-            }
-        }
-    }
-    if replacements.is_empty() {
-        return (stream_bytes.to_vec(), 0);
-    }
-
+    let edits: Vec<(std::ops::Range<usize>, &str)> = doc
+        .descendants()
+        .filter(|node| node.is_element() && node.tag_name().name() == "View")
+        .flat_map(|view| view.children().filter(roxmltree::Node::is_text))
+        .filter_map(|node| {
+            let new_value = replacement.for_xml(node.text()?.trim())?;
+            Some((node.range(), new_value))
+        })
+        .collect();
     let mut patched = text.to_owned();
-    let hits = replacements.len();
-    for (range, replacement) in replacements.into_iter().rev() {
-        if range.start <= range.end && range.end <= patched.len() {
-            let mut escaped = String::new();
-            push_xml_escaped(&mut escaped, replacement);
-            patched.replace_range(range, &escaped);
-        }
+    for (range, new_value) in edits.iter().rev() {
+        let mut escaped = String::new();
+        push_xml_escaped(&mut escaped, new_value);
+        patched.replace_range(range.clone(), &escaped);
     }
-
-    let mut out = Vec::with_capacity(prefix.len().saturating_add(patched.len()));
-    out.extend_from_slice(prefix);
+    let mut out = prefix.to_vec();
     out.extend_from_slice(patched.as_bytes());
-    (out, hits)
+    (out, edits.len())
 }
 
 /// Replaces ASCII case-insensitive occurrences of `old_path` (in raw or XML-escaped form)
@@ -204,51 +315,47 @@ pub(crate) fn replace_sw_information_path(
     (out, hits)
 }
 
-/// Replaces UTF-16LE occurrences of `old_path` (ASCII case-insensitively) in `Header2`,
-/// and also updates any immediately following MFC stem string (`<2B tag> FF FE FF <len> <stem>`)
-/// to match the SolidWorks DocumentManager `ReplaceReference` layout.
-pub(crate) fn replace_header2_path(
-    data: &[u8],
-    old_path: &str,
-    new_path: &str,
-) -> (Vec<u8>, usize) {
-    let old_units: Vec<u16> = old_path.encode_utf16().collect();
-    if old_units.is_empty() {
-        return (data.to_vec(), 0);
-    }
-    let old_byte_len = old_units.len().saturating_mul(2);
+/// Replaces the MFC strings equal to `old_path`. Strings with the file name without extension
+/// directly before a path or behind it (after a 2-byte tag) are updated as well.
+pub(crate) fn replace_binary_path(data: &[u8], old_path: &str, new_path: &str) -> (Vec<u8>, usize) {
     let new_units: Vec<u16> = new_path.encode_utf16().collect();
-    let new_bytes = encode_utf16_le(&new_units);
-    let old_stem: Vec<u16> = windows_file_stem(old_path).encode_utf16().collect();
+    let old_stem = windows_file_stem(old_path);
     let new_stem: Vec<u16> = windows_file_stem(new_path).encode_utf16().collect();
+    let mut stem_before = Vec::new();
+    write_mfc_cstring(
+        &mut stem_before,
+        &old_stem.encode_utf16().collect::<Vec<u16>>(),
+    );
 
-    let mut out = Vec::with_capacity(data.len().saturating_add(16));
+    let mut out = Vec::with_capacity(data.len());
     let mut cursor = 0usize;
     let mut hits = 0usize;
+    while let Some(&byte) = data.get(cursor) {
+        let consumed = match read_mfc_cstring(data, cursor) {
+            Some((text, consumed)) if same_text(&text, old_path) => consumed,
+            _ => {
+                out.push(byte);
+                cursor = cursor.saturating_add(1);
+                continue;
+            }
+        };
+        if out.ends_with(&stem_before) {
+            out.truncate(out.len().saturating_sub(stem_before.len()));
+            write_mfc_cstring(&mut out, &new_stem);
+        }
+        write_mfc_cstring(&mut out, &new_units);
+        cursor = cursor.saturating_add(consumed);
+        hits = hits.saturating_add(1);
 
-    while cursor < data.len() {
-        if matches_utf16_ci(data, cursor, &old_units) {
-            if !try_replace_preceding_mfc_stem_and_path(
-                &mut out, &old_units, &new_units, &old_stem, &new_stem,
-            ) {
-                patch_preceding_length_prefix(&mut out, old_units.len(), new_units.len());
-                out.extend_from_slice(&new_bytes);
-            }
-            cursor = cursor.saturating_add(old_byte_len);
-            hits = hits.saturating_add(1);
-            if let Some(consumed) =
-                try_replace_trailing_mfc_stem(data, cursor, &old_stem, &new_stem, &mut out)
-            {
-                cursor = cursor.saturating_add(consumed);
-            }
-        } else {
-            if let Some(&b) = data.get(cursor) {
-                out.push(b);
-            }
-            cursor = cursor.saturating_add(1);
+        let behind_tag = cursor.saturating_add(2);
+        if let Some((text, consumed)) = read_mfc_cstring(data, behind_tag)
+            && same_text(&text, old_stem)
+        {
+            out.extend_from_slice(data.get(cursor..behind_tag).unwrap_or(&[]));
+            write_mfc_cstring(&mut out, &new_stem);
+            cursor = behind_tag.saturating_add(consumed);
         }
     }
-
     (out, hits)
 }
 
@@ -256,255 +363,50 @@ pub(crate) fn replace_header2_path(
 /// written by SolidWorks DocumentManager `ReplaceReference`:
 /// `u32 LE pair_count` followed by `(old_path, new_path)` MFC Unicode `CString` pairs.
 ///
-/// If an existing stream does not match the structured pair table, falls back to
-/// in-place UTF-16LE binary replacement.
+/// # Errors
+/// Returns [`Error::InvalidFormat`] if an existing stream is damaged.
 pub(crate) fn upsert_replace_ref_stream(
     existing: Option<&[u8]>,
     old_path: &str,
     new_path: &str,
-) -> (Vec<u8>, usize) {
+) -> Result<Vec<u8>> {
     let mut pairs = match existing {
         None | Some([]) => Vec::new(),
-        Some(bytes) => {
-            if let Some(parsed) = parse_replace_ref_pairs(bytes) {
-                parsed
-            } else {
-                return replace_utf16_binary_path(bytes, old_path, new_path);
-            }
-        }
+        Some(bytes) => parse_replace_ref_pairs(bytes).ok_or_else(|| Error::InvalidFormat {
+            reason: "damaged stream SwDocMgrTempStorage/ReplaceRef".to_owned(),
+        })?,
     };
-
+    // An earlier replacement by old_path now leads to new_path directly, because the model
+    // data still has the earlier path.
     let mut updated = false;
-    for pair in &mut pairs {
-        if pair.1.eq_ignore_ascii_case(old_path) {
-            pair.1 = new_path.to_owned();
+    for (_, target) in &mut pairs {
+        if same_text(target, old_path) {
+            new_path.clone_into(target);
             updated = true;
         }
     }
     if !updated {
-        if let Some(pair) = pairs
-            .iter_mut()
-            .find(|(old, _)| old.eq_ignore_ascii_case(old_path))
-        {
-            pair.1 = new_path.to_owned();
-        } else {
-            pairs.push((old_path.to_owned(), new_path.to_owned()));
-        }
+        pairs.push((old_path.to_owned(), new_path.to_owned()));
     }
-    pairs.retain(|(old, new)| !old.eq_ignore_ascii_case(new));
-
-    (encode_replace_ref_pairs(&pairs), 1)
-}
-
-/// Replaces UTF-16LE occurrences of `old_path` (ASCII case-insensitively) in binary
-/// streams such as `SwDocMgrTempStorage/ReplaceRef` and `Header2`.
-///
-/// When an immediately preceding MFC/SolidWorks length prefix matches `old_path`'s
-/// code-unit or byte length, the prefix is updated to match `new_path`.
-pub(crate) fn replace_utf16_binary_path(
-    data: &[u8],
-    old_path: &str,
-    new_path: &str,
-) -> (Vec<u8>, usize) {
-    let old_units: Vec<u16> = old_path.encode_utf16().collect();
-    if old_units.is_empty() {
-        return (data.to_vec(), 0);
-    }
-    let old_byte_len = old_units.len().saturating_mul(2);
-    let new_units: Vec<u16> = new_path.encode_utf16().collect();
-    let new_bytes = encode_utf16_le(&new_units);
-
-    let mut out = Vec::with_capacity(data.len());
-    let mut cursor = 0usize;
-    let mut hits = 0usize;
-
-    while cursor < data.len() {
-        if matches_utf16_ci(data, cursor, &old_units) {
-            patch_preceding_length_prefix(&mut out, old_units.len(), new_units.len());
-            out.extend_from_slice(&new_bytes);
-            cursor = cursor.saturating_add(old_byte_len);
-            hits = hits.saturating_add(1);
-        } else {
-            if let Some(&b) = data.get(cursor) {
-                out.push(b);
-            }
-            cursor = cursor.saturating_add(1);
-        }
-    }
-
-    (out, hits)
-}
-
-fn matches_utf16_ci(data: &[u8], offset: usize, target_units: &[u16]) -> bool {
-    let Some(end) = offset.checked_add(target_units.len().saturating_mul(2)) else {
-        return false;
-    };
-    if end > data.len() {
-        return false;
-    }
-    for (idx, &expected) in target_units.iter().enumerate() {
-        let Some(actual) = read_u16_le_at(data, offset.saturating_add(idx.saturating_mul(2)))
-        else {
-            return false;
-        };
-        if to_ascii_lower_u16(actual) != to_ascii_lower_u16(expected) {
-            return false;
-        }
-    }
-    true
-}
-
-const fn to_ascii_lower_u16(unit: u16) -> u16 {
-    if matches!(unit, 0x0041..=0x005A) {
-        unit.saturating_add(32)
-    } else {
-        unit
-    }
-}
-
-fn encode_utf16_le(units: &[u16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(units.len().saturating_mul(2));
-    for &u in units {
-        out.extend_from_slice(&u.to_le_bytes());
-    }
-    out
-}
-
-fn patch_preceding_length_prefix(out: &mut [u8], old_units: usize, new_units: usize) {
-    let len = out.len();
-    if let Some(start) = len.checked_sub(4) {
-        // MFC Unicode CString marker: FF FE FF <u8 char count>
-        if out.get(start..start.saturating_add(3)) == Some([0xFF, 0xFE, 0xFF].as_slice())
-            && let Some(slot) = out.get_mut(start.saturating_add(3))
-            && usize::from(*slot) == old_units
-            && let Ok(new_u8) = u8::try_from(new_units)
-            && new_u8 < 0xFF
-        {
-            *slot = new_u8;
-            return;
-        }
-        // 32-bit code-unit count or byte count
-        if let Some(val) = read_u32_le_at(out, start) {
-            let old_u32 = u32::try_from(old_units).ok();
-            let old_bytes_u32 = u32::try_from(old_units.saturating_mul(2)).ok();
-            if old_u32 == Some(val)
-                && let Ok(new_u32) = u32::try_from(new_units)
-                && let Some(dst) = out.get_mut(start..len)
-            {
-                dst.copy_from_slice(&new_u32.to_le_bytes());
-                return;
-            }
-            if old_bytes_u32 == Some(val)
-                && let Ok(new_bytes_u32) = u32::try_from(new_units.saturating_mul(2))
-                && let Some(dst) = out.get_mut(start..len)
-            {
-                dst.copy_from_slice(&new_bytes_u32.to_le_bytes());
-                return;
-            }
-        }
-    }
-    if let Some(start) = len.checked_sub(2)
-        && let Some(val) = read_u16_le_at(out, start)
-        && u16::try_from(old_units).ok() == Some(val)
-        && let Ok(new_u16) = u16::try_from(new_units)
-        && let Some(dst) = out.get_mut(start..len)
-    {
-        dst.copy_from_slice(&new_u16.to_le_bytes());
-    }
+    pairs.retain(|(old, new)| !same_text(old, new));
+    Ok(encode_replace_ref_pairs(&pairs))
 }
 
 fn windows_file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
+/// Returns the extension with its dot, or an empty string.
+fn file_extension(path: &str) -> &str {
+    let name = windows_file_name(path);
+    name.rfind('.')
+        .and_then(|dot| name.get(dot..))
+        .unwrap_or("")
+}
+
 fn windows_file_stem(path: &str) -> &str {
-    let file_name = windows_file_name(path);
-    match file_name.rfind('.') {
-        Some(dot) if dot > 0 => file_name.get(..dot).unwrap_or(file_name),
-        _ => file_name,
-    }
-}
-
-fn try_replace_preceding_mfc_stem_and_path(
-    out: &mut Vec<u8>,
-    old_path: &[u16],
-    new_path: &[u16],
-    old_stem: &[u16],
-    new_stem: &[u16],
-) -> bool {
-    if old_stem.is_empty() || new_stem.is_empty() {
-        return false;
-    }
-    // Check if `out` ends with the MFC header for `old_path` preceded immediately by
-    // an MFC CString equal to `old_stem` (as in `Contents/DisplayLists`).
-    let path_hdr_len = if old_path.len() < 0xFF {
-        4usize
-    } else {
-        6usize
-    };
-    let stem_hdr_len = if old_stem.len() < 0xFF {
-        4usize
-    } else {
-        6usize
-    };
-    let stem_byte_len = old_stem.len().saturating_mul(2);
-    let total_back = path_hdr_len
-        .saturating_add(stem_byte_len)
-        .saturating_add(stem_hdr_len);
-    let Some(stem_start) = out.len().checked_sub(total_back) else {
-        return false;
-    };
-    let path_hdr_start = out.len().saturating_sub(path_hdr_len);
-    let Some((path_len, actual_path_hdr)) = read_mfc_cstring_len(out, path_hdr_start) else {
-        return false;
-    };
-    if path_len != old_path.len() || actual_path_hdr != path_hdr_len {
-        return false;
-    }
-    let Some((stem_len, actual_stem_hdr)) = read_mfc_cstring_len(out, stem_start) else {
-        return false;
-    };
-    if stem_len != old_stem.len() || actual_stem_hdr != stem_hdr_len {
-        return false;
-    }
-    let stem_text_start = stem_start.saturating_add(stem_hdr_len);
-    if !matches_utf16_ci(out, stem_text_start, old_stem) {
-        return false;
-    }
-
-    out.truncate(stem_start);
-    write_mfc_cstring(out, new_stem);
-    write_mfc_cstring(out, new_path);
-    true
-}
-
-fn try_replace_trailing_mfc_stem(
-    data: &[u8],
-    cursor: usize,
-    old_stem: &[u16],
-    new_stem: &[u16],
-    out: &mut Vec<u8>,
-) -> Option<usize> {
-    if old_stem.is_empty() || new_stem.is_empty() {
-        return None;
-    }
-    let tag = data.get(cursor..cursor.checked_add(2)?)?;
-    let mfc_pos = cursor.checked_add(2)?;
-    let (stem_units_len, header_len) = read_mfc_cstring_len(data, mfc_pos)?;
-    if stem_units_len != old_stem.len() {
-        return None;
-    }
-    let text_pos = mfc_pos.checked_add(header_len)?;
-    if !matches_utf16_ci(data, text_pos, old_stem) {
-        return None;
-    }
-    out.extend_from_slice(tag);
-    write_mfc_cstring(out, new_stem);
-    Some(
-        2usize
-            .saturating_add(header_len)
-            .saturating_add(old_stem.len().saturating_mul(2)),
-    )
+    let name = windows_file_name(path);
+    name.strip_suffix(file_extension(path)).unwrap_or(name)
 }
 
 fn read_mfc_cstring_len(data: &[u8], pos: usize) -> Option<(usize, usize)> {
@@ -557,11 +459,8 @@ fn write_mfc_cstring(out: &mut Vec<u8>, units: &[u16]) {
 
 fn parse_replace_ref_pairs(data: &[u8]) -> Option<Vec<(String, String)>> {
     let count = usize::try_from(read_u32_le_at(data, 0)?).ok()?;
-    if count > 10_000 {
-        return None;
-    }
     let mut pos = 4usize;
-    let mut pairs = Vec::with_capacity(count);
+    let mut pairs = Vec::new();
     for _ in 0..count {
         let (old_s, c1) = read_mfc_cstring(data, pos)?;
         pos = pos.checked_add(c1)?;
@@ -586,101 +485,119 @@ fn encode_replace_ref_pairs(pairs: &[(String, String)]) -> Vec<u8> {
 }
 
 fn unescape_xml_basic(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::internal::reference_reader::extract_utf16_cad_references;
 
-    #[test]
-    fn replaces_paths_in_compinstancetree_keywords_and_utf16_binary() {
-        let comp_xml = br#"<swSolidWorks><swHeader><swFile id="1" swPath="C:\Old\Part.SLDPRT"/></swHeader></swSolidWorks>"#;
-        let (patched_comp, hits) =
-            replace_compinstancetree_path(comp_xml, r"c:\old\part.sldprt", r"D:\New\Part2.SLDPRT");
-        assert_eq!(hits, 1);
-        assert!(
-            std::str::from_utf8(&patched_comp)
-                .unwrap()
-                .contains(r#"swPath="D:\New\Part2.SLDPRT""#)
-        );
+    fn mfc(text: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_mfc_cstring(&mut out, &text.encode_utf16().collect::<Vec<u16>>());
+        out
+    }
 
-        let kw = b"\x01\x02<Keywords><Sheet Type=\"Sheet\" Name=\"S1\"><View Name=\"V1\" Description=\"Default\">C:\\Old\\Part.SLDPRT</View></Sheet></Keywords>";
-        let (patched_kw, kw_hits) =
-            replace_keywords_path(kw, r"c:\old\part.sldprt", r"D:\New\Part2.SLDPRT");
-        assert_eq!(kw_hits, 1);
-        assert_eq!(&patched_kw[..2], b"\x01\x02");
-        assert!(
-            std::str::from_utf8(&patched_kw[2..])
-                .unwrap()
-                .contains(r"D:\New\Part2.SLDPRT")
-        );
-
-        let old = r"C:\Old\Part.SLDPRT";
-        let new = r"D:\NewFolder\Part2.SLDPRT";
-        let mut bin = Vec::new();
-        bin.extend_from_slice(&[0xFF, 0xFE, 0xFF, u8::try_from(old.len()).unwrap()]);
-        for u in old.encode_utf16() {
-            bin.extend_from_slice(&u.to_le_bytes());
-        }
-        bin.extend_from_slice(&[0, 0]);
-
-        let (patched_bin, bin_hits) = replace_utf16_binary_path(&bin, old, new);
-        assert_eq!(bin_hits, 1);
-        assert_eq!(patched_bin[3], u8::try_from(new.len()).unwrap());
-        let refs = extract_utf16_cad_references(&patched_bin);
-        assert_eq!(refs, vec![new.to_owned()]);
+    fn resolve<'a>(paths: &[&str], old: &str, new: &'a str) -> Result<Option<Replacement<'a>>> {
+        let header: Vec<u8> = paths.iter().flat_map(|path| mfc(path)).collect();
+        Replacement::resolve(&header, old, new)
     }
 
     #[test]
-    fn creates_and_chains_swdm_replace_ref_stream_and_patches_header2_stem() {
-        let old = r"c:\work\ws\p1.SLDPRT";
-        let mid = r"c:\work\ws\p1x.SLDPRT";
-        let final_p = r"c:\work\ws\p1y.SLDPRT";
+    fn resolves_references_by_path_or_unique_name() {
+        let paths = [
+            r"C:\1\a.SLDPRT",
+            r"C:\2\a.SLDPRT",
+            r"C:\1\Ö.SLDPRT",
+            r"C:\1\D.SLDDRW",
+        ];
+        let new = r"D:\x.sldprt";
+        let found = resolve(&paths, r"c:\2\A.sldprt", new).unwrap().unwrap();
+        assert_eq!(found.old_path, paths[1]);
+        assert!(!found.has_unique_name);
+        let found = resolve(&paths, "ö.sldprt", new).unwrap().unwrap();
+        assert_eq!(found.old_path, paths[2]);
+        assert!(found.has_unique_name);
+        assert!(resolve(&paths, "a.sldprt", new).is_err());
+        assert_eq!(resolve(&paths, r"C:\1\b.sldprt", new).unwrap(), None);
+    }
 
-        // 1. Create ReplaceRef from scratch (exact SWDM binary format)
-        let (rr1, h1) = upsert_replace_ref_stream(None, old, mid);
-        assert_eq!(h1, 1);
-        assert_eq!(
-            parse_replace_ref_pairs(&rr1),
-            Some(vec![(old.to_owned(), mid.to_owned())])
-        );
+    #[test]
+    fn rejects_invalid_new_paths() {
+        let long = |length: usize| format!(r"C:\{}.sldprt", "x".repeat(length - 10));
+        let old = r"C:\a.SLDPRT";
+        assert!(resolve(&[old], old, &long(254)).unwrap().is_some());
+        for new in [
+            "",
+            "b.sldprt",
+            "C:b.sldprt",
+            r"C:\.sldprt",
+            r"C:\b.txt",
+            r"C:\b.sldasm",
+            r"C:\b?.sldprt",
+            r"C:\x:b.sldprt",
+            r"C:\b/c.sldprt",
+            &long(255),
+        ] {
+            assert!(resolve(&[old], old, new).is_err(), "{new}");
+        }
+    }
 
-        // 2. Chain A -> B -> C into A -> C
-        let (rr2, h2) = upsert_replace_ref_stream(Some(&rr1), mid, final_p);
-        assert_eq!(h2, 1);
-        assert_eq!(
-            parse_replace_ref_pairs(&rr2),
-            Some(vec![(old.to_owned(), final_p.to_owned())])
-        );
-
-        // 3. Revert C -> A drops the no-op pair
-        let (rr3, _) = upsert_replace_ref_stream(Some(&rr2), final_p, old);
-        assert_eq!(parse_replace_ref_pairs(&rr3), Some(Vec::new()));
-
-        // 4. Header2 patches both full UTF-16LE path and trailing MFC stem
-        let mut h2_bin = Vec::new();
-        h2_bin.extend_from_slice(b"andle_c");
-        write_mfc_cstring(&mut h2_bin, &old.encode_utf16().collect::<Vec<u16>>());
-        h2_bin.extend_from_slice(&[0x44, 0x80]);
-        write_mfc_cstring(&mut h2_bin, &"p1".encode_utf16().collect::<Vec<u16>>());
-
-        let (patched_h2, hits) = replace_header2_path(&h2_bin, old, mid);
+    #[test]
+    fn replaces_paths_in_xml_with_other_folders() {
+        let replacement = resolve(&[r"C:\old\a&b.SLDPRT"], "a&b.sldprt", r"D:\R&D\c.sldprt")
+            .unwrap()
+            .unwrap();
+        let xml =
+            br#"<h><swFile swPath="C:\else\A&amp;B.SLDPRT"/><swFile swPath="C:\b.SLDPRT"/></h>"#;
+        let (patched, hits) = replace_compinstancetree_path(xml, &replacement);
         assert_eq!(hits, 1);
-        assert_eq!(patched_h2.len(), h2_bin.len() + 4);
         assert_eq!(
-            extract_utf16_cad_references(&patched_h2),
-            vec![mid.to_owned()]
+            String::from_utf8(patched).unwrap(),
+            r#"<h><swFile swPath="D:\R&amp;D\c.sldprt"/><swFile swPath="C:\b.SLDPRT"/></h>"#
         );
-        let stem_off = 7 + 4 + mid.len() * 2 + 2;
+        let keywords =
+            b"\x86<K><View>a&amp;b.sldprt</View><View/><View>C:\\x\\a&amp;b.sldprt</View></K>";
+        let (patched, hits) = replace_keywords_path(keywords, &replacement);
+        assert_eq!(hits, 2);
         assert_eq!(
-            read_mfc_cstring(&patched_h2, stem_off).map(|(s, _)| s),
-            Some("p1x".to_owned())
+            patched,
+            b"\x86<K><View>c.sldprt</View><View/><View>D:\\R&amp;D\\c.sldprt</View></K>"
         );
+    }
+
+    #[test]
+    fn replaces_whole_strings_with_neighbouring_stems() {
+        let (old, new) = (r"C:\p1.SLDPRT", r"C:\new\Größe.SLDPRT");
+        let data = |path: &str, stem: &str| {
+            [
+                mfc(stem),
+                mfc(path),
+                vec![0x44, 0x80],
+                mfc(stem),
+                mfc(r"C:\p1.SLDPRT.bak"),
+            ]
+            .concat()
+        };
+        let (patched, hits) = replace_binary_path(&data(old, "p1"), old, new);
+        assert_eq!(hits, 1);
+        assert_eq!(patched, data(new, "Größe"));
+    }
+
+    #[test]
+    fn creates_and_chains_replace_ref_pairs() {
+        let (a, b, c) = (r"C:\a.SLDPRT", r"C:\b.SLDPRT", r"C:\c.SLDPRT");
+        let pair = |x: &str, y: &str| Some(vec![(x.to_owned(), y.to_owned())]);
+        let first = upsert_replace_ref_stream(None, a, b).unwrap();
+        assert_eq!(first, [vec![1, 0, 0, 0], mfc(a), mfc(b)].concat());
+        let second = upsert_replace_ref_stream(Some(&first), b, c).unwrap();
+        assert_eq!(parse_replace_ref_pairs(&second), pair(a, c));
+        let reverted = upsert_replace_ref_stream(Some(&second), c, a).unwrap();
+        assert_eq!(parse_replace_ref_pairs(&reverted), Some(Vec::new()));
+        assert!(upsert_replace_ref_stream(first.get(..20), a, b).is_err());
     }
 }
