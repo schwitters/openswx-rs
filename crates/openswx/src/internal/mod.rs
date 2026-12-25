@@ -5,6 +5,7 @@ pub(crate) mod cmgrhdr_reader;
 pub(crate) mod compound_file;
 pub(crate) mod cutlist_writer;
 pub(crate) mod decompressor;
+pub(crate) mod explode;
 pub(crate) mod metadata_reader;
 pub(crate) mod modern_parser;
 pub(crate) mod modern_writer;

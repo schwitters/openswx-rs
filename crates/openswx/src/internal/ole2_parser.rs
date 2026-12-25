@@ -1,7 +1,13 @@
 //! Minimal OLE2 Compound Document (CFB) detector and parser for pre-2015 files.
+//!
+//! Streams named `__ZLB` or `__Zip` are decompressed and stored without the suffix. If both
+//! exist, `__Zip` is an outdated copy from an older version and is ignored.
+
+use std::collections::BTreeSet;
 
 use crate::internal::byte_reader::{read_u16_le_at, read_u32_le_at, read_u64_le_at};
-use crate::internal::decompressor::{inflate_raw, inflate_zlb};
+use crate::internal::decompressor::inflate_zlb;
+use crate::internal::explode::explode;
 use crate::internal::stream_store::StreamMap;
 
 const OLE2_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
@@ -56,6 +62,15 @@ struct DirEntry {
     child: u32,
     start_sector: u32,
     size: u64,
+}
+
+/// Streams found so far.
+struct Collected<'a> {
+    streams: &'a mut StreamMap,
+    /// Names of `__ZLB` streams without the suffix, including damaged ones.
+    zlb_names: BTreeSet<String>,
+    /// `__Zip` streams with their names without the suffix.
+    zip_streams: Vec<(&'a DirEntry, String)>,
 }
 
 struct OleReader<'a> {
@@ -336,7 +351,13 @@ impl<'a> OleReader<'a> {
         }
     }
 
-    fn traverse(&self, node_idx: u32, parent_path: &str, out: &mut StreamMap, depth: usize) {
+    fn traverse<'s>(
+        &'s self,
+        node_idx: u32,
+        parent_path: &str,
+        out: &mut Collected<'s>,
+        depth: usize,
+    ) {
         if node_idx == NO_ENTRY || depth > 256 {
             return;
         }
@@ -363,23 +384,7 @@ impl<'a> OleReader<'a> {
         let has_control = path.bytes().any(|b| b < 0x20);
         if !has_control {
             if node.entry_type == TYPE_STREAM {
-                let raw = self.read_entry_data(node);
-                if let Some(base_name) = path.strip_suffix("__Zip")
-                    && !base_name.is_empty()
-                {
-                    if let Some(decompressed) = inflate_raw(&raw) {
-                        out.entry(base_name.to_owned()).or_insert(decompressed);
-                    }
-                } else if let Some(base_name) = path.strip_suffix("__ZLB")
-                    && !base_name.is_empty()
-                {
-                    if let Some(decompressed) = inflate_zlb(&raw) {
-                        out.entry(base_name.to_owned()).or_insert(decompressed);
-                    }
-                    out.entry(path).or_insert(raw);
-                } else {
-                    out.entry(path).or_insert(raw);
-                }
+                self.add_stream(node, path, out);
             } else if node.entry_type == TYPE_STORAGE && node.child != NO_ENTRY {
                 self.traverse(node.child, &path, out, next_depth);
             }
@@ -388,11 +393,43 @@ impl<'a> OleReader<'a> {
         self.traverse(node.right, parent_path, out, next_depth);
     }
 
-    fn populate_streams(&self, out: &mut StreamMap) {
+    fn add_stream<'s>(&'s self, node: &'s DirEntry, path: String, out: &mut Collected<'s>) {
+        if let Some(name) = path.strip_suffix("__Zip")
+            && !name.is_empty()
+        {
+            out.zip_streams.push((node, name.to_owned()));
+            return;
+        }
+        let raw = self.read_entry_data(node);
+        if let Some(name) = path.strip_suffix("__ZLB")
+            && !name.is_empty()
+        {
+            out.zlb_names.insert(name.to_owned());
+            if let Some(decompressed) = inflate_zlb(&raw) {
+                out.streams.entry(name.to_owned()).or_insert(decompressed);
+            }
+        }
+        out.streams.entry(path).or_insert(raw);
+    }
+
+    fn populate_streams(&self, streams: &mut StreamMap) {
+        let mut out = Collected {
+            streams,
+            zlb_names: BTreeSet::new(),
+            zip_streams: Vec::new(),
+        };
         if let Some(root) = self.dir.first()
             && root.child != NO_ENTRY
         {
-            self.traverse(root.child, "", out, 0);
+            self.traverse(root.child, "", &mut out, 0);
+        }
+        for (node, name) in out.zip_streams {
+            if !out.zlb_names.contains(&name)
+                && !out.streams.contains_key(&name)
+                && let Some(data) = explode(&self.read_entry_data(node))
+            {
+                out.streams.insert(name, data);
+            }
         }
     }
 }
@@ -410,6 +447,42 @@ pub(crate) fn parse_ole2_format(data: &[u8], streams: &mut StreamMap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::internal::compound_file::{CompoundContent, CompoundEntry, write_compound_file};
+
+    /// Parses a file with the given root streams.
+    fn parse(entries: &[(&str, &[u8])]) -> StreamMap {
+        let children = entries
+            .iter()
+            .map(|(name, data)| {
+                CompoundEntry::new(
+                    name.encode_utf16().collect(),
+                    CompoundContent::Stream(data.to_vec()),
+                )
+            })
+            .collect();
+        let root = CompoundEntry::new(Vec::new(), CompoundContent::Storage(children));
+        let mut streams = StreamMap::new();
+        assert!(parse_ole2_format(
+            &write_compound_file(&root).unwrap(),
+            &mut streams
+        ));
+        streams
+    }
+
+    #[test]
+    fn explodes_zip_streams_unless_they_are_outdated() {
+        let zip = [0x00, 0x04, 0x82, 0x24, 0x25, 0x8F, 0x80, 0x7F];
+        let streams = parse(&[("Data__Zip", &zip)]);
+        assert_eq!(streams.get("Data").unwrap(), b"AIAIAIAIAIAIA");
+
+        // One frame with the byte "x" as a stored deflate block.
+        let mut zlb = vec![0; 16];
+        zlb.extend_from_slice(&[1, 0, 0, 0, 6, 0, 0, 0, 1, 1, 0, 0xFE, 0xFF, b'x']);
+        let streams = parse(&[("Data__Zip", &zip), ("Data__ZLB", &zlb)]);
+        assert_eq!(streams.get("Data").unwrap(), b"x");
+        let streams = parse(&[("Data__Zip", &zip), ("Data__ZLB", b"damaged")]);
+        assert_eq!(streams.get("Data"), None);
+    }
 
     #[test]
     fn detects_ole2_magic_and_rejects_short_data() {
