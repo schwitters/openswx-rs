@@ -10,7 +10,9 @@
 use roxmltree::{Document as XmlDocument, Node};
 
 use crate::error::{Error, Result};
-use crate::internal::property_writer::{PropertyValue, push_xml_escaped, validate_xml_text};
+use crate::internal::property_writer::{
+    PropertyValue, find_name, push_xml_escaped, validate_xml_text,
+};
 use crate::internal::xml_readers::is_deleted_property;
 
 /// Returns whether the cut-list stream contains feature `item_name`.
@@ -64,7 +66,7 @@ pub(crate) fn upsert_cutlist_property_xml(
         let start = bom_offset.saturating_add(range.start);
         let end = bom_offset.saturating_add(range.end);
         let replacement = render_custom_property(
-            prop_name,
+            existing.attribute("Name").unwrap_or(prop_name),
             &raw_value,
             type_label,
             is_added_by_api(existing),
@@ -151,18 +153,22 @@ fn find_feature<'a, 'input>(
     })
 }
 
-/// Finds a property that is either active or marked as deleted.
+/// Finds a property that is either active or marked as deleted. Case is ignored as in
+/// [`find_name`].
 fn find_custom_property<'a, 'input>(
     feature: Node<'a, 'input>,
     prop_name: &str,
     deleted: bool,
 ) -> Option<Node<'a, 'input>> {
-    feature.children().find(|n| {
+    let mut properties = feature.children().filter(|n| {
         n.is_element()
             && n.tag_name().name() == "CustomProperty"
-            && n.attribute("Name") == Some(prop_name)
             && is_deleted_property(*n) == deleted
-    })
+    });
+    let names = properties
+        .clone()
+        .map(|n| n.attribute("Name").unwrap_or_default());
+    properties.nth(find_name(names, prop_name)?)
 }
 
 fn is_added_by_api(property: Node<'_, '_>) -> bool {
@@ -306,6 +312,19 @@ mod tests {
 
     fn edit(xml: &[u8], name: &str, value: &str) -> Vec<u8> {
         upsert_cutlist_property_xml(xml, "Tube", name, &PropertyValue::from(value)).unwrap()
+    }
+
+    #[test]
+    fn property_names_ignore_case() {
+        let xml = cut_list(LINKED);
+        let edited = edit(xml.as_bytes(), "LENGTH", "7");
+        let properties = &parse_cutlist_xml(&edited)[0].properties;
+        assert_eq!(properties.len(), 1);
+        assert_eq!(properties.get("Length").map(String::as_str), Some("7"));
+        let removed = remove_cutlist_property_xml(&edited, "Tube", "length")
+            .unwrap()
+            .unwrap();
+        assert!(parse_cutlist_xml(&removed)[0].properties.is_empty());
     }
 
     #[test]

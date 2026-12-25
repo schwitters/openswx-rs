@@ -158,6 +158,9 @@ impl SwxEditor {
 
     /// Sets or inserts a file-level custom property in `docProps/custom.xml`.
     ///
+    /// Like SolidWorks, this ignores the case of ASCII and Latin-1 letters in names. An existing
+    /// property keeps its spelling.
+    ///
     /// # Errors
     /// Returns [`Error::InvalidArgument`] if `name` is empty.
     pub fn set_global_property(
@@ -173,6 +176,7 @@ impl SwxEditor {
     /// Removes a file-level custom property from `docProps/custom.xml`.
     ///
     /// Returns `Ok(true)` if the property existed and was removed, or `Ok(false)` if absent.
+    /// The case of the name is ignored.
     ///
     /// # Errors
     /// Returns [`Error::InvalidFormat`] if `docProps/custom.xml` is unreadable, or
@@ -190,6 +194,9 @@ impl SwxEditor {
 
     /// Sets or inserts a configuration-specific custom property in
     /// `docProps/Config-<config_index>-Properties.xml`.
+    ///
+    /// Like SolidWorks, this ignores the case of ASCII and Latin-1 letters in names. An existing
+    /// property keeps its spelling.
     ///
     /// # Errors
     /// Returns [`Error::InvalidArgument`] if `config_index < 0` or `name` is empty.
@@ -214,6 +221,7 @@ impl SwxEditor {
     /// `docProps/Config-<config_index>-Properties.xml`.
     ///
     /// Returns `Ok(true)` if the property existed and was removed, or `Ok(false)` if absent.
+    /// The case of the name is ignored.
     ///
     /// # Errors
     /// Returns [`Error::InvalidArgument`] if `config_index < 0`, or [`Error::InvalidFormat`]
@@ -243,6 +251,9 @@ impl SwxEditor {
     /// configuration. SolidWorks restores values that it determines itself, such as
     /// length, angles and quantity.
     ///
+    /// Like SolidWorks, this ignores the case of ASCII and Latin-1 letters in names. An existing
+    /// property keeps its spelling.
+    ///
     /// # Errors
     /// Returns [`Error::InvalidArgument`] if `config_index < 0` or a name is empty,
     /// [`Error::NotFound`] if the cut-list stream or item does not exist, or
@@ -268,6 +279,7 @@ impl SwxEditor {
     /// would keep them otherwise.
     ///
     /// Returns `Ok(true)` if the property existed and was removed, or `Ok(false)` if absent.
+    /// The case of the name is ignored.
     ///
     /// # Errors
     /// Returns [`Error::InvalidArgument`] if `config_index < 0` or a name is empty,

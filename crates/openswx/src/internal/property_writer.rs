@@ -121,6 +121,30 @@ pub(crate) fn validate_xml_text(label: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Compares without regard to the case of ASCII and Latin-1 letters.
+pub(crate) fn same_text(a: &str, b: &str) -> bool {
+    a.chars().map(fold_char).eq(b.chars().map(fold_char))
+}
+
+fn fold_char(c: char) -> char {
+    match c {
+        'A'..='Z' | 'À'..='Ö' | 'Ø'..='Þ' => c.to_lowercase().next().unwrap_or(c),
+        _ => c,
+    }
+}
+
+/// Returns the position of `name`. Like SolidWorks, this ignores case, but it prefers the
+/// exact spelling.
+pub(crate) fn find_name<'a>(
+    mut names: impl Iterator<Item = &'a str> + Clone,
+    name: &str,
+) -> Option<usize> {
+    names
+        .clone()
+        .position(|other| other == name)
+        .or_else(|| names.position(|other| same_text(other, name)))
+}
+
 /// Inserts or updates `name` in a SolidWorks custom/configuration property XML stream.
 pub(crate) fn upsert_property_xml(
     existing_xml: Option<&[u8]>,
@@ -142,7 +166,8 @@ pub(crate) fn upsert_property_xml(
         Some(bytes) => read_stored_properties(bytes)?,
     };
 
-    if let Some(existing) = props.iter_mut().find(|p| p.name == name) {
+    let position = find_name(props.iter().map(|p| p.name.as_str()), name);
+    if let Some(existing) = position.and_then(|i| props.get_mut(i)) {
         existing.vt_tag = vt_tag;
         existing.raw_value = raw_value;
         existing.expression = None;
@@ -178,11 +203,10 @@ pub(crate) fn remove_property_xml(
         return Ok(None);
     }
     let mut props = read_stored_properties(existing_xml)?;
-    let before = props.len();
-    props.retain(|p| p.name != name);
-    if props.len() == before {
+    let Some(position) = find_name(props.iter().map(|p| p.name.as_str()), name) else {
         return Ok(None);
-    }
+    };
+    props.remove(position);
     Ok(Some(render_property_xml(&props, is_config_stream)))
 }
 
@@ -425,6 +449,45 @@ pub(crate) fn push_xml_escaped(out: &mut String, input: &str) {
 mod tests {
     use super::*;
     use crate::internal::xml_readers::parse_property_xml;
+
+    #[test]
+    fn names_ignore_case_but_prefer_the_exact_spelling() {
+        let set = |xml: Option<&[u8]>, name: &str, value: &str| {
+            upsert_property_xml(xml, false, name, &PropertyValue::from(value)).unwrap()
+        };
+        let names = |xml: &[u8]| -> Vec<(String, String)> {
+            parse_typed_properties_xml(xml)
+                .unwrap()
+                .into_iter()
+                .map(|p| (p.name, p.raw_value))
+                .collect()
+        };
+        let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        let xml = set(Some(&set(None, "Größe", "1")), "Maße", "2");
+        let xml = set(Some(&set(Some(&xml), "GRÖßE", "3")), "maSSe", "4");
+        assert_eq!(
+            names(&xml),
+            [pair("Größe", "3"), pair("Maße", "2"), pair("maSSe", "4")]
+        );
+
+        // Files can contain both spellings.
+        let both = String::from_utf8(xml).unwrap().replace("maSSe", "MAßE");
+        let edited = set(Some(both.as_bytes()), "MAßE", "5");
+        assert_eq!(names(&edited)[1..], [pair("Maße", "2"), pair("MAßE", "5")]);
+        let removed = remove_property_xml(&edited, false, "MAßE")
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&removed), [pair("Größe", "3"), pair("Maße", "2")]);
+        let removed = remove_property_xml(&removed, false, "gRÖßE")
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&removed), [pair("Maße", "2")]);
+        assert!(
+            remove_property_xml(&removed, false, "Größe")
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn upsert_and_remove_custom_properties_roundtrip() {

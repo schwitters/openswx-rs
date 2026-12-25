@@ -11,7 +11,7 @@ use roxmltree::Document as XmlDocument;
 
 use crate::error::{Error, Result};
 use crate::internal::byte_reader::{read_u16_le_at, read_u32_le_at};
-use crate::internal::property_writer::{push_xml_escaped, validate_xml_text};
+use crate::internal::property_writer::{push_xml_escaped, same_text, validate_xml_text};
 
 /// Longer strings have a different length field, which `SolidWorks` was never seen to write.
 const MAX_PATH_UNITS: usize = 254;
@@ -190,18 +190,6 @@ fn model_paths(data: &[u8]) -> Vec<String> {
         }
     }
     paths
-}
-
-/// Compares without regard to the case of ASCII and Latin-1 letters.
-fn same_text(a: &str, b: &str) -> bool {
-    a.chars().map(fold_char).eq(b.chars().map(fold_char))
-}
-
-fn fold_char(c: char) -> char {
-    match c {
-        'A'..='Z' | 'À'..='Ö' | 'Ø'..='Þ' => c.to_lowercase().next().unwrap_or(c),
-        _ => c,
-    }
 }
 
 /// Replaces `swPath="..."` attributes of files in `swXmlContents/COMPINSTANCETREE`.
