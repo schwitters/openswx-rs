@@ -61,6 +61,10 @@ pub struct BomNode {
     pub is_synthesized: bool,
     /// Whether the referenced document could not be resolved on disk.
     pub is_missing: bool,
+    /// Whether the component instances are suppressed.
+    pub is_suppressed: bool,
+    /// Whether the component instances are marked "exclude from BOM".
+    pub exclude_from_bom: bool,
     /// All mapped canonical fields (`description`, `revision`, `status`, etc.).
     pub fields: BTreeMap<String, String>,
     /// Diagnostics attached specifically to this node.
@@ -123,6 +127,12 @@ fn render_node(
     }
     if node.is_missing {
         details.push_str(" [MISSING]");
+    }
+    if node.is_suppressed {
+        details.push_str(" [SUPPRESSED]");
+    }
+    if node.exclude_from_bom {
+        details.push_str(" [EXCLUDED]");
     }
     lines.push(format!("{prefix}{connector}{details}"));
 

@@ -122,6 +122,8 @@ fn build_multi_model_drawing(
         is_part_in_part: false,
         is_synthesized: false,
         is_missing: false,
+        is_suppressed: false,
+        exclude_from_bom: false,
         fields,
         diagnostics: Vec::new(),
         children: Vec::new(),
@@ -191,7 +193,7 @@ fn missing_drawing_model_node(
     cfg_name: &str,
     error: Option<&ResolveError>,
 ) -> BomNode {
-    let name = extract_filename(win_path).unwrap_or(win_path).to_owned();
+    let name = document_name(win_path).unwrap_or(win_path).to_owned();
     let (code, message) = match error {
         Some(ResolveError::Ambiguous { .. }) => ("ambiguous_reference", format!("{error:?}")),
         Some(err) => ("resolve_error", err.to_string()),
@@ -221,6 +223,8 @@ fn missing_drawing_model_node(
         is_part_in_part: false,
         is_synthesized: false,
         is_missing: true,
+        is_suppressed: false,
+        exclude_from_bom: false,
         fields: BTreeMap::new(),
         diagnostics: vec![BomDiagnostic {
             severity: DiagnosticSeverity::Error,
@@ -409,6 +413,8 @@ fn build_node(
         is_part_in_part: false,
         is_synthesized: false,
         is_missing: false,
+        is_suppressed: false,
+        exclude_from_bom: false,
         fields,
         diagnostics: cfg_diag.into_iter().collect(),
         children: Vec::new(),
@@ -468,39 +474,36 @@ fn process_assembly_component(
     state: &mut BuildState<'_>,
     depth: usize,
 ) -> Result<()> {
-    if comp.path.is_empty() {
-        return Ok(());
-    }
-    let resolved = match state.resolver.resolve(&comp.path, parent_path.parent()) {
-        Ok(Some(resolved)) => resolved,
-        Ok(None) => {
-            parent_node
-                .children
-                .push(missing_component_node(comp, None));
-            return Ok(());
-        }
-        Err(err) => {
-            parent_node
-                .children
-                .push(missing_component_node(comp, Some(&err)));
-            return Ok(());
-        }
+    let resolved = if comp.path.is_empty() {
+        Ok(None)
+    } else {
+        state.resolver.resolve(&comp.path, parent_path.parent())
     };
-    let child_cfg =
-        (!comp.configuration_name.is_empty()).then_some(comp.configuration_name.as_str());
-    let child_node = build_node(
-        &resolved.path,
-        &resolved.document,
-        child_cfg,
-        Some(comp.path.clone()),
-        state,
-        depth.saturating_add(1),
-    )?;
+    let mut child_node = match resolved {
+        Ok(Some(resolved)) => {
+            let child_cfg =
+                (!comp.configuration_name.is_empty()).then_some(comp.configuration_name.as_str());
+            build_node(
+                &resolved.path,
+                &resolved.document,
+                child_cfg,
+                Some(comp.path.clone()),
+                state,
+                depth.saturating_add(1),
+            )?
+        }
+        Ok(None) => missing_component_node(comp, None),
+        Err(err) => missing_component_node(comp, Some(&err)),
+    };
+    child_node.is_suppressed = comp.is_suppressed;
+    child_node.exclude_from_bom = comp.exclude_from_bom;
     if state.config.is_excluded_kind(&child_node.kind) {
         return Ok(());
     }
-    if let Some(existing) =
-        find_matching_child(&mut parent_node.children, &child_node, state.config)
+    if let Some(existing) = parent_node
+        .children
+        .iter_mut()
+        .find(|c| is_same_item(c, &child_node, state.config.aggregation_mode))
     {
         existing.quantity = existing.quantity.saturating_add(1);
     } else {
@@ -509,41 +512,28 @@ fn process_assembly_component(
     Ok(())
 }
 
-fn find_matching_child<'a>(
-    children: &'a mut [BomNode],
-    candidate: &BomNode,
-    config: &BomConfig,
-) -> Option<&'a mut BomNode> {
-    match config.aggregation_mode {
-        AggregationMode::ByNumber => {
-            if candidate.number.is_empty() {
-                return None;
-            }
-            children
-                .iter_mut()
-                .find(|c| !c.is_cutlist_item && c.number == candidate.number)
-        }
-        AggregationMode::ByPathAndConfig => {
-            let cand_key = candidate
-                .source_path
-                .as_deref()
-                .or(candidate.windows_path.as_deref())
-                .unwrap_or(&candidate.name);
-            children.iter_mut().find(|c| {
-                if c.is_cutlist_item {
-                    return false;
-                }
-                let key = c
-                    .source_path
-                    .as_deref()
-                    .or(c.windows_path.as_deref())
-                    .unwrap_or(&c.name);
-                key.eq_ignore_ascii_case(cand_key)
-                    && c.configuration
-                        .eq_ignore_ascii_case(&candidate.configuration)
-            })
-        }
+/// Returns whether two component instances belong into one BOM row.
+fn is_same_item(a: &BomNode, b: &BomNode, mode: AggregationMode) -> bool {
+    if a.is_cutlist_item
+        || a.is_missing != b.is_missing
+        || a.is_suppressed != b.is_suppressed
+        || a.exclude_from_bom != b.exclude_from_bom
+    {
+        return false;
     }
+    // The number of a missing document is unknown.
+    if mode == AggregationMode::ByNumber && !b.is_missing {
+        return !b.number.is_empty() && a.number == b.number;
+    }
+    document_key(a).eq_ignore_ascii_case(document_key(b))
+        && a.configuration.eq_ignore_ascii_case(&b.configuration)
+}
+
+fn document_key(node: &BomNode) -> &str {
+    node.source_path
+        .as_deref()
+        .or(node.windows_path.as_deref())
+        .unwrap_or(&node.name)
 }
 
 fn process_cutlist_item(item: &CutListItem, parent_node: &mut BomNode, config: &BomConfig) {
@@ -559,24 +549,16 @@ fn process_cutlist_item(item: &CutListItem, parent_node: &mut BomNode, config: &
 
     let is_part_in_part =
         item.properties.contains_key(PART_IN_PART_GUID_PROP) || kind.eq_ignore_ascii_case("FT");
-    let item_count = u64::try_from(item.quantity.max(0)).unwrap_or(0);
-    let (dim1, dim2, quantity, count) = if is_part_in_part {
-        (Some(1.0), Some(0.0), item_count.max(1), 0)
-    } else {
-        (
-            parse_dim(fields.get("dim1")),
-            parse_dim(fields.get("dim2")),
-            1,
-            item_count,
-        )
-    };
+    let (dim1, dim2, quantity, count) = cutlist_amounts(item, &fields, is_part_in_part);
     let number = fields.get("number").cloned().unwrap_or_default();
 
-    if let Some(existing) = parent_node
-        .children
-        .iter_mut()
-        .find(|c| c.is_cutlist_item && c.number == number && c.dim1 == dim1 && c.dim2 == dim2)
-    {
+    if let Some(existing) = parent_node.children.iter_mut().find(|c| {
+        c.is_cutlist_item
+            && c.number == number
+            && c.dim1 == dim1
+            && c.dim2 == dim2
+            && (!number.is_empty() || c.name == item.name)
+    }) {
         if is_part_in_part {
             existing.quantity = existing.quantity.saturating_add(quantity);
         } else {
@@ -605,10 +587,31 @@ fn process_cutlist_item(item: &CutListItem, parent_node: &mut BomNode, config: &
         is_part_in_part,
         is_synthesized: false,
         is_missing: false,
+        is_suppressed: false,
+        exclude_from_bom: false,
         fields,
         diagnostics: Vec::new(),
         children: Vec::new(),
     });
+}
+
+/// Returns the dimensions, quantity and count of a cut-list item.
+fn cutlist_amounts(
+    item: &CutListItem,
+    fields: &BTreeMap<String, String>,
+    is_part_in_part: bool,
+) -> (Option<f64>, Option<f64>, u64, u64) {
+    let item_count = u64::try_from(item.quantity.max(0)).unwrap_or(0);
+    if is_part_in_part {
+        (Some(1.0), Some(0.0), item_count.max(1), 0)
+    } else {
+        (
+            parse_dim(fields.get("dim1")),
+            parse_dim(fields.get("dim2")),
+            1,
+            item_count,
+        )
+    }
 }
 
 fn attach_material_child(parent: &mut BomNode, mat_kind: &str) {
@@ -635,6 +638,8 @@ fn attach_material_child(parent: &mut BomNode, mat_kind: &str) {
         is_part_in_part: false,
         is_synthesized: true,
         is_missing: false,
+        is_suppressed: false,
+        exclude_from_bom: false,
         fields: BTreeMap::new(),
         diagnostics: Vec::new(),
         children: Vec::new(),
@@ -642,9 +647,10 @@ fn attach_material_child(parent: &mut BomNode, mat_kind: &str) {
 }
 
 fn missing_component_node(comp: &Component, error: Option<&ResolveError>) -> BomNode {
-    let raw_name = extract_filename(&comp.path).unwrap_or(&comp.name);
-    let name = strip_instance_suffix(raw_name).to_owned();
-    let doc_type = if name.to_ascii_lowercase().ends_with(".sldasm") {
+    let name = document_name(&comp.path)
+        .unwrap_or_else(|| strip_instance_suffix(&comp.name))
+        .to_owned();
+    let doc_type = if comp.path.to_ascii_lowercase().ends_with(".sldasm") {
         DocumentType::Assembly
     } else {
         DocumentType::Part
@@ -655,6 +661,10 @@ fn missing_component_node(comp: &Component, error: Option<&ResolveError>) -> Bom
             error.map_or_else(String::new, ToString::to_string),
         ),
         Some(err) => ("resolve_error", err.to_string()),
+        None if comp.path.is_empty() => (
+            "missing_reference",
+            format!("component '{}' has no document path", comp.name),
+        ),
         None => (
             "missing_reference",
             format!("referenced document '{}' not found", comp.path),
@@ -667,7 +677,7 @@ fn missing_component_node(comp: &Component, error: Option<&ResolveError>) -> Bom
         doc_type,
         configuration: comp.configuration_name.clone(),
         source_path: None,
-        windows_path: Some(comp.path.clone()),
+        windows_path: (!comp.path.is_empty()).then(|| comp.path.clone()),
         quantity: 1,
         count: 1,
         dim1: None,
@@ -677,6 +687,8 @@ fn missing_component_node(comp: &Component, error: Option<&ResolveError>) -> Bom
         is_part_in_part: false,
         is_synthesized: false,
         is_missing: true,
+        is_suppressed: false,
+        exclude_from_bom: false,
         fields: BTreeMap::new(),
         diagnostics: vec![BomDiagnostic {
             severity: DiagnosticSeverity::Error,
@@ -766,6 +778,22 @@ fn normalize_derived_config(name: &str) -> String {
         Some(idx) => name.get(..idx).unwrap_or(name).trim().to_owned(),
         None => name.trim().to_owned(),
     }
+}
+
+/// Returns the file name of a reference without the SolidWorks extension.
+fn document_name(reference_path: &str) -> Option<&str> {
+    let name = extract_filename(reference_path)?;
+    Some(match name.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.is_empty()
+                && ["sldprt", "sldasm", "slddrw"]
+                    .iter()
+                    .any(|e| ext.eq_ignore_ascii_case(e)) =>
+        {
+            stem
+        }
+        _ => name,
+    })
 }
 
 fn strip_instance_suffix(name: &str) -> &str {

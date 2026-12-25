@@ -590,27 +590,22 @@ fn get_preview_png(streams: &StreamMap, stream_name: &str) -> Vec<u8> {
     extract_png(span)
 }
 
+/// Finds the configuration indices in `docProps/Config-N-*`, `Contents/Config-N*` and the
+/// legacy `Config-N-Properties`. Other legacy `Config-N-*` streams can belong to deleted
+/// configurations.
 fn discover_config_indices(streams: &StreamMap) -> BTreeSet<i32> {
-    let mut indices = BTreeSet::new();
-    for name in streams.keys() {
-        for prefix in ["docProps/Config-", "Contents/Config-", "Config-"] {
-            let Some(rest) = name.strip_prefix(prefix) else {
-                continue;
-            };
-            let mut digits = rest.split('-').next().unwrap_or(rest);
-            if digits.is_empty() {
-                let end = rest
-                    .find(|c: char| !c.is_ascii_digit())
-                    .unwrap_or(rest.len());
-                digits = rest.get(..end).unwrap_or("");
+    streams
+        .keys()
+        .filter_map(|name| {
+            if let Some(rest) = name.strip_prefix("Config-") {
+                return rest.strip_suffix("-Properties")?.parse().ok();
             }
-            if let Ok(n) = digits.parse::<i32>() {
-                indices.insert(n);
-            }
-            break;
-        }
-    }
-    indices
+            let rest = name
+                .strip_prefix("docProps/Config-")
+                .or_else(|| name.strip_prefix("Contents/Config-"))?;
+            rest.split('-').next()?.parse().ok()
+        })
+        .collect()
 }
 
 fn resolve_config_name(
@@ -1001,6 +996,26 @@ mod tests {
         );
         assert_eq!(doc.configurations().len(), 1);
         assert_eq!(doc.configurations()[0].name, "Default");
+    }
+
+    #[test]
+    fn ignores_streams_of_deleted_configurations() {
+        let streams: StreamMap = [
+            "Config-0-PreviewPNG",
+            "Config-1",
+            "Config-2-Properties",
+            "Contents/Config-3",
+            "Contents/Config-4-Partition",
+            "docProps/Config-5-Properties.xml",
+            "docProps/Config-x-Properties.xml",
+        ]
+        .into_iter()
+        .map(|name| (name.to_owned(), Vec::new()))
+        .collect();
+        assert_eq!(
+            discover_config_indices(&streams),
+            BTreeSet::from([2, 3, 4, 5])
+        );
     }
 
     #[test]

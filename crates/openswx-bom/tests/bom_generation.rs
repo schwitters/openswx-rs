@@ -628,3 +628,138 @@ fn build_minimal_modern_part() -> Vec<u8> {
     out.extend_from_slice(&comp);
     out
 }
+
+fn assembly_doc(components: Vec<Component>) -> Document {
+    Document {
+        doc_type: DocumentType::Assembly,
+        configurations: vec![Configuration {
+            name: "Default".to_owned(),
+            components,
+            ..Configuration::default()
+        }],
+        ..Document::default()
+    }
+}
+
+/// Builds the BOM of `Top.SLDASM` and returns the lines below the root.
+fn child_lines(resolver: &mut InMemoryResolver, config: &BomConfig) -> Vec<String> {
+    let result = build_bom(Path::new("Top.SLDASM"), config, resolver).expect("BOM");
+    format_bom_tree(&result.root)
+        .lines()
+        .skip(1)
+        .map(|line| line.chars().skip(4).collect())
+        .collect()
+}
+
+#[test]
+fn missing_components_are_counted_and_reported() {
+    let mut resolver = InMemoryResolver::default();
+    resolver.insert(
+        "Top.SLDASM",
+        assembly_doc(vec![
+            comp("Gone-1-1", r"C:\Parts\Gone-1.SLDPRT", false),
+            comp("Gone-1-2", r"C:\Parts\gone-1.sldprt", false),
+            comp("NoPath-4-1", "", false),
+            comp("NoPath-4-2", "", false),
+            comp("NoPath-5-1", "", false),
+        ]),
+    );
+    for aggregation_mode in [AggregationMode::ByNumber, AggregationMode::ByPathAndConfig] {
+        let config = BomConfig {
+            aggregation_mode,
+            ..BomConfig::default_erp()
+        };
+        assert_eq!(
+            child_lines(&mut resolver, &config),
+            [
+                "[MISSING] <no-number> (Gone-1) qty=2 [MISSING]",
+                "[MISSING] <no-number> (NoPath-4) qty=2 [MISSING]",
+                "[MISSING] <no-number> (NoPath-5) qty=1 [MISSING]",
+            ]
+        );
+        let result = build_bom(Path::new("Top.SLDASM"), &config, &mut resolver).unwrap();
+        let messages: Vec<&str> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "missing_reference")
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                r"referenced document 'C:\Parts\Gone-1.SLDPRT' not found",
+                "component 'NoPath-4-1' has no document path",
+                "component 'NoPath-5-1' has no document path",
+            ]
+        );
+        assert_eq!(result.root.children[1].windows_path, None);
+    }
+}
+
+#[test]
+fn suppressed_and_excluded_instances_have_their_own_rows() {
+    let mut resolver = InMemoryResolver::default();
+    resolver.insert("Bolt.SLDPRT", part_doc(&[("Teilenummer", "9")]));
+    let excluded = Component {
+        exclude_from_bom: true,
+        ..comp("Bolt-3", "Bolt.SLDPRT", false)
+    };
+    resolver.insert(
+        "Top.SLDASM",
+        assembly_doc(vec![
+            comp("Bolt-1", "Bolt.SLDPRT", false),
+            comp("Bolt-2", "Bolt.SLDPRT", true),
+            excluded,
+            comp("Bolt-4", "Bolt.SLDPRT", true),
+        ]),
+    );
+    for aggregation_mode in [AggregationMode::ByNumber, AggregationMode::ByPathAndConfig] {
+        let mut config = BomConfig {
+            aggregation_mode,
+            ..BomConfig::default_erp()
+        };
+        assert_eq!(child_lines(&mut resolver, &config), ["[KT] 9 (Bolt) qty=1"]);
+        config.filter.exclude_suppressed = false;
+        config.filter.exclude_from_bom = false;
+        assert_eq!(
+            child_lines(&mut resolver, &config),
+            [
+                "[KT] 9 (Bolt) qty=1",
+                "[KT] 9 (Bolt) qty=2 [SUPPRESSED]",
+                "[KT] 9 (Bolt) qty=1 [EXCLUDED]",
+            ]
+        );
+    }
+}
+
+#[test]
+fn cutlist_items_without_number_are_merged_only_with_the_same_name() {
+    let item = |name: &str, quantity, pairs: &[(&str, &str)]| CutListItem {
+        name: name.to_owned(),
+        quantity,
+        properties: props(pairs),
+    };
+    let mut frame = part_doc(&[]);
+    frame.configurations[0].cut_list = vec![
+        item("Tube", 4, &[]),
+        item("Plate", 3, &[]),
+        item("Tube", 1, &[]),
+        item("A", 1, &[("Teilenummer", "7")]),
+        item("B", 2, &[("Teilenummer", "7")]),
+    ];
+    let mut resolver = InMemoryResolver::default();
+    resolver.insert("Frame.SLDPRT", frame);
+    let result = build_bom(
+        Path::new("Frame.SLDPRT"),
+        &BomConfig::default_erp(),
+        &mut resolver,
+    )
+    .unwrap();
+    let rows: Vec<(&str, u64)> = result
+        .root
+        .children
+        .iter()
+        .map(|c| (c.name.as_str(), c.count))
+        .collect();
+    assert_eq!(rows, [("Tube", 5), ("Plate", 3), ("A", 3)]);
+}

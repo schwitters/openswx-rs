@@ -18,8 +18,10 @@ All keys are **optional**. Any omitted key falls back to its documented default 
 
 ### `aggregation_mode` Values
 
-- `"by_number"` *(default)*: Groups assembly children that share the same non-empty mapped `number` field. Components without a `number` are not merged.
+- `"by_number"` *(default)*: Groups assembly children that share the same non-empty mapped `number` field. Components without a `number` are not merged, except instances of the same missing document.
 - `"by_path_and_config"`: Groups assembly children by `(resolved_path | windows_path, configuration)` (case-insensitive). Works even when parts have no part numbers and keeps different configurations of the same `.SLDPRT` separate (e.g. `Screw.SLDPRT` in `M8x20` vs `M8x30`).
+
+In both modes, suppressed instances and instances marked "exclude from BOM" get their own rows (`is_suppressed`, `exclude_from_bom`) if the filters keep them.
 
 ### `drawing_mode` Values
 
@@ -132,7 +134,7 @@ You can freely rename `property` to whatever custom property names your SolidWor
 | `"number"` | `BomNode.number` (`String`) | Aggregation key in `by_number` mode, cut-list grouping, `require_root_number` check. |
 | `"kind"` | `BomNode.kind` (`String`) | Selects `[[known_kinds]]`, `[[enforce_configuration_for_kind]]`, `exclude_kinds`, and validation scopes. Defaults to `"BG"` (assembly), `"KT"` (part), `"MT"` (cut-list item) when unmapped/empty. |
 | `"material_number"` | `BomNode.material_number` (`Option<String>`) | Used as `number` of the synthesized material child (`synthesize_material_child`). |
-| `"dim1"` | `BomNode.dim1` (`Option<f64>`) | Parsed numerically (`,` or `.` decimal separator); cut-list grouping key `(number, dim1, dim2)` and copied to synthesized material child. |
+| `"dim1"` | `BomNode.dim1` (`Option<f64>`) | Parsed numerically (`,` or `.` decimal separator); cut-list grouping key `(number, dim1, dim2)`, plus the item name if `number` is empty, and copied to synthesized material child. |
 | `"dim2"` | `BomNode.dim2` (`Option<f64>`) | Second numeric dimension; same role as `dim1`. |
 
 **Every other `field` name is completely free-form** (e.g. `"description"`, `"revision"`, `"customer"`, `"coating"`, `"erp_code"`). All mapped fields are stored in `BomNode.fields` (serialized in JSON) and can be referenced by `required_fields`, `forbidden_fields`, and `[[validations]]`.
@@ -164,7 +166,7 @@ Field-level validation rules evaluated on every non-missing node in the BOM tree
 
 | Code | Severity | Trigger |
 |---|---|---|
-| `missing_reference` | `Error` | Referenced assembly component or drawing model file could not be found by the resolver. |
+| `missing_reference` | `Error` | Referenced assembly component or drawing model file could not be found by the resolver, or a component has no document path. |
 | `bom_has_no_number` | `Error` | `structure_validations.require_root_number = true` and root `number` is empty. |
 | `bom_contains_no_items` | `Error` | `structure_validations.allow_empty = false` and root has no children. |
 | `bom_is_circular` | `Error` | `structure_validations.detect_circular = true` and a reference cycle was detected. |
